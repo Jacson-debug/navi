@@ -1148,7 +1148,9 @@ function searchItems(q, tab) {
     const pl = S.places.length ? searchPlaces(qn, D, norm) : [];
     const po = S.pois ? searchPois(qn, D) : [];
     const hinted = qn.split(/[\s.,№#]+/).some(w => POI_HINT[w]);
-    if (hinted) out.push(...po, ...pl); else out.push(...pl, ...po);
+    // точна назва місця («Ашан») важить більше, ніж випадковий збіг усередині назви села («Ташань»)
+    const exactPo = po.length && normQ(po[0].name) === qn, exactPl = pl.length && normQ(pl[0].name).split(/[\s,]+/).includes(qn);
+    if (hinted || (exactPo && !exactPl)) out.push(...po, ...pl); else out.push(...pl, ...po);
   }
   if (tab !== 'fuel' && S.bld && qn.length >= 2) {
     for (const r of S.bld.search(q, here, 20)) {
@@ -1201,6 +1203,15 @@ const POI_HINT = { 'метро': ['metro'], 'м': ['metro'], 'станція': [
   'шиномонтаж': ['service'], 'автомийка': ['carwash'], 'мийка': ['carwash'], 'паркінг': ['parking'], 'парковка': ['parking'],
   'міст': ['bridge'], 'стадіон': ['stadium'], 'бібліотека': ['library'], 'поліція': ['police'], 'зарядка': ['charge'] };
 const POI_SKIP = new Set(['на', 'біля', 'в', 'у', 'вул', 'вулиця', 'просп', 'проспект']);
+// «нова пошта 5» — саме №5, а не №250: число шукаємо цілим
+const isNum = (t) => /^\d+$/.test(t);
+function hasNum(n, t) {
+  for (let i = n.indexOf(t); i >= 0; i = n.indexOf(t, i + 1)) {
+    const a = n.charCodeAt(i - 1), b = n.charCodeAt(i + t.length);
+    if (!(a >= 48 && a <= 57) && !(b >= 48 && b <= 57)) return true;
+  }
+  return false;
+}
 function searchPois(qn, D) {
   const P = S.pois; if (!P) return [];
   const words = qn.split(/[\s.,№#]+/).filter(Boolean);
@@ -1216,7 +1227,7 @@ function searchPois(qn, D) {
     if (!toks.length && !hint.has(kind)) continue;
     const n = P.nn[i];
     let ok = true;
-    for (const t of toks) { if (!n.includes(t)) { ok = false; break; } }
+    for (const t of toks) { if (!(isNum(t) ? hasNum(n, t) : n.includes(t))) { ok = false; break; } }
     if (!ok) continue;
     const d = D(P.x[i], P.y[i]);
     const exact = !toks.length ? 1 : n === q ? 0 : n.startsWith(q) ? 1 : 2;
