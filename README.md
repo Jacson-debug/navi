@@ -18,6 +18,9 @@
 | `js/testcity.js`, `js/simulator.js` | тестове місто та симулятор поїздки для перевірки алгоритму |
 | `tools/sim.mjs` | консольна перевірка точності: `node tools/sim.mjs 12` |
 | `tools/prepare_osm.py` | підготовка справжньої карти Києва й області з OpenStreetMap |
+| `tools/extract_extra.py` | місця для пошуку (метро, кафе, аптеки, Нова пошта…) і смуги на перехрестях з OSM → `data/pois.json`, `data/lanes.json` |
+| `tools/make_voice.py` | готові голосові фрази (Piper, українські диктори) → `data/voice.json`, `data/voice-*.mp3` |
+| `.github/workflows/build-extra.yml` | збирає ці дані на GitHub сам (Actions → «Дані Наві» → Run workflow) і кладе в `data/` |
 | `sw.js`, `manifest.webmanifest`, `icons/` | офлайн-кеш та встановлення на головний екран |
 | `data/` | сюди лягають `graph.json` і `fuel.json` після підготовки карти |
 
