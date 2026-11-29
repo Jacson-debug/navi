@@ -1,0 +1,65 @@
+# Збирає додаткові дані «Наві» прямо на GitHub: місця для пошуку, смуги на перехрестях і готовий голос.
+# Запускається сам, коли змінюються скрипти в tools/, або вручну: Actions → «Дані Наві» → Run workflow.
+# Результат — коміт у data/ (pois.json, lanes.json, voice.json, voice-*.mp3, extra-report.txt).
+name: Дані Наві
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/extract_extra.py'
+      - 'tools/make_voice.py'
+      - '.github/workflows/build-extra.yml'
+permissions:
+  contents: write
+concurrency:
+  group: build-extra
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Інструменти
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q osmium-tool ffmpeg
+          pip install -q osmium
+          echo "# Збірка $(date -u +%Y-%m-%dT%H:%MZ)" > data/extra-report.txt
+          osmium --version | head -1 >> data/extra-report.txt
+      - name: Карта OSM (Київ і область)
+        run: |
+          curl -L --fail --retry 3 -o ukraine.osm.pbf https://download.geofabrik.de/europe/ukraine-latest.osm.pbf
+          osmium extract -b 29.25,49.17,32.20,51.56 ukraine.osm.pbf -o region.pbf --overwrite
+          rm ukraine.osm.pbf
+          osmium tags-filter region.pbf nwr/amenity nwr/shop nwr/tourism nwr/leisure nwr/historic nwr/healthcare \
+            nwr/railway=station,halt nwr/public_transport=station nwr/aeroway=aerodrome nwr/office=government \
+            nwr/man_made=bridge w/bridge:name nwr/natural=water -o pois.pbf --overwrite
+          osmium tags-filter region.pbf w/turn:lanes w/turn:lanes:forward w/turn:lanes:backward -o lanes.pbf --overwrite
+          ls -la *.pbf
+      - name: Місця і смуги
+        continue-on-error: true
+        run: python tools/extract_extra.py --pois pois.pbf --lanes lanes.pbf --out data --report data/extra-report.txt
+      - name: Голос
+        continue-on-error: true
+        run: |
+          pip install -q piper-tts || true
+          pip show piper-tts | grep -i '^version' | sed 's/^/piper-tts /' >> data/extra-report.txt
+          if ! python tools/make_voice.py --out data --report data/extra-report.txt; then
+            echo "новий Piper не впорався — пробую 1.2.0" >> data/extra-report.txt
+            pip install -q 'piper-tts==1.2.0'
+            python tools/make_voice.py --out data --report data/extra-report.txt
+          fi
+      - name: Записати в репозиторій
+        run: |
+          cat data/extra-report.txt
+          git config user.name "navi-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/extra-report.txt
+          for f in data/pois.json data/lanes.json data/voice.json data/voice-*.mp3; do if [ -f "$f" ]; then git add "$f"; fi; done
+          git commit -m "Дані: місця, смуги, голос ($(date -u +%Y-%m-%d))" || exit 0
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"

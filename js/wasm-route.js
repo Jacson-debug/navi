@@ -13,7 +13,7 @@ export function wasmSupported() {
 
 export async function createWasmRouter(graph, hooks = {}) {
   const mark = hooks.stage || (() => {});
-  const n = graph.nNodes, m = graph.n, HCAP = 1 << 19;
+  const n = graph.nNodes, m = graph.n, HCAP = 1 << 20;   // запас для маршрутів через усю область (Миронівка ~320 тис. вузлів)
   let off = 1 << 20;
   const take = (bytes) => { const o = off; off += (bytes + 15) & ~15; return o; };
   const o = {

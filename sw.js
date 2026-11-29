@@ -4,12 +4,12 @@
 //   SHELL — код (html/js/іконки). Кожна версія — цілісний набір у своєму кеші.
 //   DATA  — карта, будинки, АЗС, назви місцевостей: десятки мегабайтів. Лежить окремо,
 //           щоб оновлення коду НЕ змушувало телефон качати їх знову.
-const SHELL_CACHE = 'navi-shell-v0.8.29';
+const SHELL_CACHE = 'navi-shell-v0.8.32';
 const DATA_CACHE = 'navi-data-v1';
 const KEEP = [SHELL_CACHE, DATA_CACHE];
 const SHELL = ['./', './index.html', './manifest.webmanifest', './keep.mp4',
   './js/app.js', './js/engine.js', './js/motion.js', './js/filter.js', './js/graph.js',
-  './js/astar.js', './js/wasm-route.js', './js/wasm-bin.js', './js/geo.js', './js/traffic.js', './js/buildings.js', './js/voice.js',
+  './js/astar.js', './js/wasm-route.js', './js/wasm-bin.js', './js/geo.js', './js/traffic.js', './js/buildings.js', './js/voice.js', './js/lanes.js',
   './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 
 // Код встановлюється лише цілим набором однієї версії: усі js і index.html мають завантажитися,

@@ -26,6 +26,12 @@
   .turn { background:var(--panel); border-left:6px solid var(--accent); border-radius:14px; padding:10px 14px; display:none; }
   .turn.show { display:block; }
   .turn .d { font-size:30px; font-weight:800; } .turn .t { font-size:17px; color:var(--fg); }
+  .turn .lanes { display:none; margin-top:8px; background:#0b1220; border-radius:10px; padding:4px 6px; width:max-content; max-width:100%; }
+  .turn .lanes.show { display:flex; }
+  .lane { flex:none; padding:0 3px; overflow:visible; } .lane + .lane { border-left:2px dashed #3b4556; }
+  .lane path { fill:none; stroke-width:3.2; stroke-linecap:round; stroke-linejoin:round; }
+  .lane path.on { stroke:#ffffff; } .lane path.off { stroke:#4b5565; }
+  .lane.act { background:rgba(255,255,255,.06); border-radius:6px; }
   .bottom { position:fixed; left:0; right:0; bottom:0; padding:10px 12px calc(env(safe-area-inset-bottom) + 10px); display:grid; grid-template-columns:repeat(4,1fr); gap:8px; background:linear-gradient(transparent,var(--bg)); pointer-events:none; }
   .bottom button { pointer-events:auto; white-space:nowrap; padding:12px 6px; font-size:14px; }
   button { font:inherit; color:var(--fg); background:var(--panel); border:1px solid rgba(255,255,255,.08); border-radius:14px; padding:12px 14px; font-size:15px; flex:1 1 auto; min-width:0; }
@@ -75,7 +81,11 @@
     <span class="pill" id="alarmLogChip" style="display:none;background:#2563eb;color:#fff;cursor:pointer">📤 Надіслати журнал без GPS</span>
     <span class="pill" id="conf">упевненість —</span>
   </div>
-  <div class="turn" id="turn"><div class="d" id="turnDist"></div><div class="t" id="turnText"></div></div>
+  <div class="turn" id="turn"><div class="d" id="turnDist"></div><div class="t" id="turnText"></div><div class="lanes" id="turnLanes"></div></div>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+    <marker id="laOn" viewBox="0 0 10 10" refX="3" refY="5" markerWidth="3" markerHeight="3" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#ffffff"/></marker>
+    <marker id="laOff" viewBox="0 0 10 10" refX="3" refY="5" markerWidth="3" markerHeight="3" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#4b5565"/></marker>
+  </defs></svg>
   <div class="where" id="where"></div>
   <div class="hint" id="hint"></div>
 </div>
@@ -93,7 +103,7 @@
 <div class="sheet" id="sheetSearch">
   <button class="close" data-close="sheetSearch">✕</button>
   <h3>Куди їдемо?</h3>
-  <input id="addrInput" type="search" placeholder="Вулиця і номер, або назва АЗС" autocomplete="off" enterkeyhint="search" style="width:100%;font:inherit;font-size:17px;padding:12px;border-radius:12px;border:1px solid rgba(255,255,255,.12);background:#0b0f14;color:var(--fg)">
+  <input id="addrInput" type="search" placeholder="Адреса, місто чи село, або назва АЗС" autocomplete="off" enterkeyhint="search" style="width:100%;font:inherit;font-size:17px;padding:12px;border-radius:12px;border:1px solid rgba(255,255,255,.12);background:#0b0f14;color:var(--fg)">
   <div class="tabs">
     <button data-tab="all" class="on">Усе</button>
     <button data-tab="addr">Адреси</button>
@@ -109,7 +119,8 @@
   <div class="row"><div class="name">Показувати частинки<small>хмара гіпотез фільтра</small></div><button id="btnParticles">Увімк/вимк</button></div>
   <div class="row"><div class="name">Карта на північ / за курсом</div><button id="btnRotate">Перемкнути</button></div>
   <div class="row"><div class="name">Знайти мене<small id="geoInfo">вежі, Wi-Fi і супутники</small></div><button id="btnLocateNet">Знайти</button></div>
-  <div class="row"><div class="name">Голосові підказки<small id="voiceState"></small></div><button id="btnVoice">Увімк/вимк</button></div>
+  <div class="row"><div class="name">Підказки<small id="voiceState"></small><small>швидко — кнопкою 🔊 на карті. «Голос поверх музики» не зупиняє музику; якщо телефон на беззвучному, iPhone його глушить</small></div><button id="btnVoice">Змінити</button></div>
+  <div class="row"><div class="name">Диктор<small id="speakerState">—</small></div><button id="btnSpeaker">Інший</button></div>
   <div class="row"><div class="name">Шар пробок<small>типова швидкість за вашими поїздками о цій годині</small></div><button id="btnTraffic">Увімк/вимк</button></div>
   <div class="row"><div class="name">Пам'ять пробок<small id="trafficInfo"></small></div><button id="btnTrafficClear">Очистити</button></div>
   <div class="row"><div class="name">Масштаб за швидкістю<small id="zoomInfo">—</small></div><button id="btnAutoZoom">Увімк/вимк</button></div>
@@ -124,11 +135,12 @@
   <div class="row"><div class="name">Журнал позицій<small>усе, що iOS давала як позицію (час, похибка, звідки). Після поїздки під час тривоги — «Поділитися» і надіслати мені</small></div><div style="display:flex;flex-direction:column;gap:6px"><button id="btnFixLog">Поділитися</button><button id="btnFixLogClear">Очистити</button></div></div>
   <div class="row"><div class="name">Зберегти лог поїздки<small>файл для розбору на комп'ютері</small></div><button id="btnRec">Зберегти</button></div>
   <div class="row"><div class="name">Дані карти</div><div id="dataInfo" style="color:var(--muted);font-size:13px"></div></div>
-  <div class="row"><div class="name">Версія</div><div id="ver" style="color:var(--muted)">0.8.29</div></div>
+  <div class="row"><div class="name">Версія</div><div id="ver" style="color:var(--muted)">0.8.32</div></div>
 </div>
 
 <div class="rail">
   <button id="btnOrient" title="Орієнтація карти">⬆︎ Пн</button>
+  <button id="btnSound" title="Звук підказок">🔊</button>
   <button id="btnCenter" class="fab">⌖ Де я</button>
 </div>
 <div class="toast" id="toast"></div>

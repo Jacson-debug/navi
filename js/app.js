@@ -6,7 +6,8 @@ import { createWasmRouter, wasmSupported } from './wasm-route.js';
 import { dist, angleDiff } from './geo.js';
 import { TrafficMemory, trafficColor, VMAX } from './traffic.js';
 import { Buildings, normStreet, shortStreet } from './buildings.js';
-import { Voice, turnPhrase, audioSessionInfo } from './voice.js';
+import { Voice, turnPhrase, audioSessionInfo, VOICE_MODES, distKey, minutesKey, maneuverOf, MANEUVER_TEXT, MANEUVER_ARROW, laneKey, LANE_TEXT } from './voice.js';
+import { Lanes, activeLanes, lanesHtml } from './lanes.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -141,6 +142,7 @@ async function loadData() {
     (async () => {
       await loadBuildings();
       try { const r = await fetch('data/places.json'); if (r.ok) { S.places = await r.json(); draw(); } } catch (e) { logErr('places: ' + e.message); }
+      await loadExtra();
     })();
     return { graph, fuel, real: true };
   } catch (e) {
@@ -150,6 +152,25 @@ async function loadData() {
     toast('Немає даних карти');
     throw e;
   }
+}
+
+// Місця для пошуку (метро, кафе, аптеки…) і смуги на перехрестях — збираються на GitHub (tools/extract_extra.py).
+// Немає файлів — просто немає цих можливостей, решта працює.
+const normQ = (t) => (t || '').toLowerCase().replace(/[’'`ʼ]/g, '').replace(/ґ/g, 'г');
+async function loadExtra() {
+  try {
+    const r = await fetch('data/pois.json');
+    if (r.ok) {
+      const d = await r.json();
+      S.pois = { n: d.n.length, x: Int32Array.from(d.x), y: Int32Array.from(d.y), k: Uint8Array.from(d.k), name: d.n, sub: d.s,
+                 kinds: d.kinds, nn: d.n.map(normQ), built: d.built };
+      if (S._res && $('sheetSearch').classList.contains('show')) renderSearch();
+    }
+  } catch (e) { logErr('pois: ' + e.message); }
+  try {
+    const r = await fetch('data/lanes.json');
+    if (r.ok) { S.lanes = new Lanes(await r.json()); S._laneCache = null; }
+  } catch (e) { logErr('lanes: ' + e.message); }
 }
 
 // WebAssembly-рушій: виділяємо пам'ять і копіюємо в неї граф (≈ 46 МБ) один раз, коли карта вже завантажена.
@@ -180,6 +201,9 @@ async function findRoute(from, to, { maxExpand = 300000, timeoutMs = 9000 } = {}
     if (w) {
       S.engineUsed = 'WebAssembly';
       const ov = trafficOverrides(g, S.traffic, TrafficMemory.slot());
+      // WebAssembly швидкий (300 тис. вузлів ≈ 80 мс): даємо йому всю область — інакше далекі
+      // міста (Миронівка, ~120 км дорогою) не знаходились, бо пошук упирався в ліміт.
+      maxExpand = Math.max(maxExpand, 1200000);
       let r = w.route(from, to, { vmax: VMAX, maxExpand, ov, timeoutMs });
       r = await r;
       if (r) return r;
@@ -616,6 +640,7 @@ async function routeTo(f) {
   // не має за що вбивати сторінку, навіть якщо пошук триватиме кілька секунд.
   S.routing = true;
   stage('route:search');
+  if (S.voice?.mode === 'voice') S.voice._loadPart(1);   // «час у дорозі» — щоб фраза встигла до першої підказки
   try { document.activeElement?.blur?.(); } catch { }
   await new Promise(r => requestAnimationFrame(() => setTimeout(r, 80)));   // клавіатура й вікно пошуку встигають закритись
   // Економія пам'яті: на час маршруту вивантажуємо будинки (~50 МБ) — це дає запас пошуку
@@ -656,11 +681,37 @@ async function routeTo(f) {
   const km = (r.length / 1000).toFixed(1), min = Math.max(1, Math.round(r.time / 60));
   toast(`${f.name || 'Маршрут'} · ${km} км · ~${min} хв`);
   stage('route:voice');
-  if (!SAFE) S.voice?.say(`Маршрут побудовано, ${km.replace('.', ' і ')} кілометра, приблизно ${min} хвилин`, 'route', 0);
+  if (!SAFE) S.voice?.say(`Маршрут побудовано, ${km.replace('.', ' і ')} кілометра, приблизно ${min} хвилин`, 'route', 0, ['route', minutesKey(min)]);
   stage('route:draw');
   draw(); updateTurn();
   stage('route:done');
   setTimeout(markOk, 3000);
+}
+
+// На вузлі є вибір, куди їхати (не враховуючи розвороту назад)?
+function isChoice(g, prev, e) {
+  const outs = g.outEdges(e.a); let n = 0;
+  const back = prev && prev.id != null ? g.rev[prev.id] : -1;
+  for (let k = 0; k < outs.length; k++) if (outs[k] !== back) n++;
+  return n >= 2;
+}
+// Смуги для маневру на початку ребра edges[mi]. Якщо на самому перехресті немає — шукаємо трохи раніше
+// по маршруту (широкі вулиці з розділювачем: смуги підписані на першому перетині).
+function lanesFor(g, edges, mi, man, stEdge) {
+  const look = (k) => {
+    const e = g.edge(edges[k]), prev = k === 0 ? stEdge : g.edge(edges[k - 1]);
+    if (!prev) return null;
+    const [x, y] = g.nodeXY(e.a);
+    return S.lanes.at(x, y, prev.hdg);
+  };
+  let L = look(mi), back = 0;
+  for (let k = mi - 1; !L && k >= 1 && back < 120; k--) {
+    const e = g.edge(edges[k]), prev = g.edge(edges[k - 1]);
+    back += e.len;
+    if (Math.abs(angleDiff(e.hdg, prev.hdg)) > 0.5) break;
+    L = look(k);
+  }
+  return L ? activeLanes(L, man) : null;
 }
 
 function updateTurn() {
@@ -687,7 +738,7 @@ function updateTurn() {
       const to = S.routeInfo ? S.routeInfo.nodes[S.routeInfo.nodes.length - 1] : g.nearestNode([S.target.x, S.target.y]);
       S.routing = true;
       findRoute(st.edge.b, to, { maxExpand: 150000, timeoutMs: 5000 })
-        .then(r => { if (r) { S.routeInfo = r; S.routeSteps = instructions(g, r); S.lastSpoken = null; S.engine?.setRoute(r.edges); toast('Перебудовую маршрут'); } })
+        .then(r => { if (r) { S.routeInfo = r; S.routeSteps = instructions(g, r); S.lastSpoken = null; S._laneCache = null; S.engine?.setRoute(r.edges); toast('Перебудовую маршрут'); S.voice?.say('Маршрут перебудовано', 'reroute', 20, ['reroute']); } })
         .catch(e => logErr('rebuild: ' + e.message))
         .finally(() => { S.routing = false; });
     }
@@ -695,35 +746,65 @@ function updateTurn() {
     return;
   }
 
-  let text = 'Прибуття', spoken = 'Прибуття', arrow = '🏁', turnKey = 'end';
+  let text = 'Прибуття', spoken = 'Прибуття', arrow = '🏁', turnKey = 'end', man = 'dest', mi = -1, prevE = st.edge;
   for (let i = from + 1; i < edges.length; i++) {
     const e = g.edge(edges[i]);
     const prev = i === 0 ? st.edge : g.edge(edges[i - 1]);
     const deg = angleDiff(e.hdg, prev.hdg) * 180 / Math.PI;
-    if (Math.abs(deg) > 30) {
-      const dir = deg > 0 ? 'праворуч' : 'ліворуч';
-      text = dir + (e.name ? ', ' + shortStreet(e.name) : '');
-      spoken = dir + (e.name ? ', ' + e.name : '');
-      arrow = deg > 0 ? '↱' : '↰'; turnKey = i + '|' + text;
+    // поворот лише там, де є вибір: на вигині дороги без перехрестя мовчимо
+    if (Math.abs(deg) > 30 && isChoice(g, prev, e)) {
+      man = maneuverOf(deg); mi = i; prevE = prev;
+      const mt = MANEUVER_TEXT[man];
+      text = mt + (e.name ? ', ' + shortStreet(e.name) : '');
+      spoken = mt + (e.name ? ', ' + e.name : '');
+      arrow = MANEUVER_ARROW[man]; turnKey = i + '|' + text;
       break;
     }
     d += e.len;
   }
+  // наступний маневр одразу за цим (до 150 м) — «…, потім ліворуч»
+  let man2 = null;
+  if (mi >= 0) {
+    let d2 = 0;
+    for (let j = mi + 1; j < edges.length && d2 < 150; j++) {
+      const e = g.edge(edges[j]), prev = g.edge(edges[j - 1]);
+      const deg = angleDiff(e.hdg, prev.hdg) * 180 / Math.PI;
+      if (Math.abs(deg) > 30 && isChoice(g, prev, e)) { man2 = maneuverOf(deg); break; }
+      d2 += e.len;
+    }
+  }
+  // смуги перед цим маневром
+  let lanes = null;
+  if (S.lanes && mi >= 0) {
+    if (!S._laneCache || S._laneCache.key !== turnKey) S._laneCache = { key: turnKey, info: lanesFor(g, edges, mi, man, st.edge) };
+    lanes = S._laneCache.info;
+  }
 
   $('turnDist').textContent = `${arrow} ${d < 1000 ? Math.round(d / 10) * 10 + ' м' : (d / 1000).toFixed(1) + ' км'}`;
   $('turnText').textContent = text;
+  const ln = $('turnLanes');
+  if (lanes && d < 1200) { const h = lanesHtml(lanes); if (ln._h !== h) { ln.innerHTML = h; ln._h = h; } ln.classList.add('show'); }
+  else ln.classList.remove('show');
   el.classList.add('show');
   hint('');
 
-  // голос: на 500 м, 200 м і перед самим поворотом — по одному разу на маневр
-  const stage = d > 500 ? 0 : d > 200 ? 1 : d > 60 ? 2 : 3;
+  // голос: на швидкій дорозі ~за кілометр, далі ~500 м, ~200 м і перед самим поворотом — по разу
+  const fast = (prevE?.level ?? 2) >= 4;
+  const stage = d <= 70 ? 3 : d <= 250 ? 2 : d <= 600 ? 1 : (fast && d <= 1600) ? 0 : -1;
   if (!S.lastSpoken || S.lastSpoken.key !== turnKey) S.lastSpoken = { key: turnKey, stage: -1 };
-  if (stage > S.lastSpoken.stage && stage >= 1) {
+  if (stage >= 0 && stage > S.lastSpoken.stage) {
     S.lastSpoken.stage = stage;
-    S.voice?.say(turnPhrase(stage === 3 ? 0 : stage === 2 ? 200 : 500, spoken), turnKey + stage, 0);
+    const lk = lanes && stage <= 2 ? laneKey(lanes.active, lanes.lanes.length) : null;
+    if (stage === 3) {
+      if (man !== 'dest') S.voice?.say(turnPhrase(0, spoken) + (man2 ? ', потім ' + MANEUVER_TEXT[man2] : ''), turnKey + stage, 0,
+        man2 ? [man, 'then', man2] : [man]);
+    } else {
+      S.voice?.say(turnPhrase(d, spoken) + (lk ? ', ' + LANE_TEXT[lk] : ''), turnKey + stage, 0,
+        [distKey(d), man, lk].filter(Boolean));
+    }
   }
   if (d < 30 && turnKey === 'end') {
-    toast('Ви на місці'); S.voice?.say('Ви прибули', 'arrive', 0);
+    toast('Ви на місці'); S.voice?.say('Ви прибули', 'arrive', 0, ['arrived']);
     S.routeInfo = null; S.engine?.setRoute(null); S.target = null; S.pin = null; el.classList.remove('show');
     if (ECO() && !S.bld && !S.bldLoading) setTimeout(() => loadBuildings(), 1500);
   }
@@ -1061,6 +1142,14 @@ function searchItems(q, tab) {
     }
     out.sort((a, b) => a.d - b.d);
   }
+  // Населені пункти й місцевості (Миронівка, Обухів, Видубичі, Троєщина…) — з довідника назв.
+  // Місця (метро, кафе, аптеки) і населені пункти: якщо в запиті є вид («метро», «аптека») — місця першими
+  if (tab !== 'fuel' && qn.length >= 2) {
+    const pl = S.places.length ? searchPlaces(qn, D, norm) : [];
+    const po = S.pois ? searchPois(qn, D) : [];
+    const hinted = qn.split(/[\s.,№#]+/).some(w => POI_HINT[w]);
+    if (hinted) out.push(...po, ...pl); else out.push(...pl, ...po);
+  }
   if (tab !== 'fuel' && S.bld && qn.length >= 2) {
     for (const r of S.bld.search(q, here, 20)) {
       out.push({ kind: r.streetOnly ? 'street' : 'addr', name: r.text, x: r.x, y: r.y, d: r.d,
@@ -1068,6 +1157,79 @@ function searchItems(q, tab) {
     }
   }
   return out.slice(0, 40);
+}
+
+const PLACE_KIND = { city: 'місто', town: 'місто', village: 'село', hamlet: 'селище', suburb: 'район', borough: 'район',
+  quarter: 'місцевість', neighbourhood: 'мікрорайон', isolated_dwelling: 'хутір' };
+const PLACE_RANK = { city: 0, town: 1, suburb: 2, borough: 2, quarter: 3, neighbourhood: 3, village: 4, hamlet: 5, isolated_dwelling: 6 };
+// Службові слова в запиті («станція метро Видубичі», «село Миронівка») не заважають знайти назву.
+const PLACE_STOP = new Set(['станція', 'ст', 'метро', 'м', 'місто', 'село', 'с', 'смт', 'селище', 'район', 'мікрорайон', 'масив', 'житловий', 'вокзал']);
+function searchPlaces(qn, D, norm) {
+  const toks = qn.split(/[\s.,]+/).filter(t => t && !PLACE_STOP.has(t));
+  if (!toks.length || toks.join('').length < 3) return [];
+  const res = [];
+  for (const p of S.places) {
+    const n = norm(p.n), words = n.split(/[\s-]+/);
+    let ok = true;
+    for (const t of toks) { if (!words.some(w => w.startsWith(t)) && !n.includes(t)) { ok = false; break; } }
+    if (!ok) continue;
+    const d = D(p.x, p.y);
+    const exact = n === toks.join(' ') ? 0 : 1;
+    if (d > 200000 || (exact && d > 120000)) continue;   // поза картою або далекий неточний збіг («Стара аптека» за 90+ км)
+    res.push({ p, d, score: exact * 10 + (PLACE_RANK[p.k] ?? 5) * 2 - Math.log10((p.p || 0) + 1) + d / 50000 });
+  }
+  res.sort((a, b) => a.score - b.score);
+  return res.slice(0, 8).map(({ p, d }) => ({ kind: 'place', name: p.n, x: p.x, y: p.y, d,
+    sub: (PLACE_KIND[p.k] || 'місцевість') + (p.p > 1000 ? ` · ${Math.round(p.p / 1000)} тис. мешк.` : ''), group: 'Населені пункти й місцевості' }));
+}
+
+// Місця (POI): «Позняки» → станція метро, кафе «Позняки»…; «аптека» → найближчі аптеки.
+const POI_ICON = { metro: '🚇', lrt: '🚊', rail: '🚆', bus: '🚌', air: '✈️', bridge: '🌉', mall: '🛍', market: '🧺', super: '🛒',
+  shop: '🏪', cafe: '☕', rest: '🍽', fast: '🍔', bar: '🍺', pharm: '💊', hosp: '🏥', clinic: '🩺', dent: '🦷', vet: '🐾', bank: '🏦',
+  np: '📦', post: '✉️', school: '🏫', kinder: '🧸', uni: '🎓', college: '🎓', police: '👮', fire: '🚒', gov: '🏛', court: '⚖️',
+  worship: '⛪', hotel: '🏨', museum: '🖼', sight: '📸', theatre: '🎭', cinema: '🎬', park: '🌳', stadium: '🏟', sport: '🏅',
+  fitness: '💪', carwash: '🧽', service: '🔧', parts: '⚙️', parking: '🅿️', charge: '🔌', water: '💧', library: '📚' };
+// Слова-підказки виду: «метро Позняки», «аптека», «кафе на Оболоні»
+const POI_HINT = { 'метро': ['metro'], 'м': ['metro'], 'станція': ['metro', 'rail', 'lrt'], 'ст': ['metro', 'rail'], 'вокзал': ['rail', 'bus'],
+  'автостанція': ['bus'], 'автовокзал': ['bus'], 'аеропорт': ['air'], 'кафе': ['cafe'], 'кавярня': ['cafe'], 'кава': ['cafe'],
+  'ресторан': ['rest'], 'піцерія': ['rest', 'fast'], 'макдональдз': ['fast'], 'бар': ['bar'], 'паб': ['bar'], 'аптека': ['pharm'],
+  'лікарня': ['hosp'], 'поліклініка': ['clinic'], 'клініка': ['clinic'], 'стоматологія': ['dent'], 'магазин': ['shop', 'super'],
+  'супермаркет': ['super'], 'трц': ['mall'], 'тц': ['mall'], 'трк': ['mall'], 'ринок': ['market'], 'базар': ['market'], 'парк': ['park'],
+  'пошта': ['np', 'post'], 'укрпошта': ['post'], 'школа': ['school'], 'садок': ['kinder'], 'дитсадок': ['kinder'],
+  'університет': ['uni'], 'коледж': ['college'], 'готель': ['hotel'], 'храм': ['worship'], 'церква': ['worship'], 'собор': ['worship'],
+  'музей': ['museum'], 'театр': ['theatre'], 'кінотеатр': ['cinema'], 'кіно': ['cinema'], 'банк': ['bank'], 'сто': ['service'],
+  'шиномонтаж': ['service'], 'автомийка': ['carwash'], 'мийка': ['carwash'], 'паркінг': ['parking'], 'парковка': ['parking'],
+  'міст': ['bridge'], 'стадіон': ['stadium'], 'бібліотека': ['library'], 'поліція': ['police'], 'зарядка': ['charge'] };
+const POI_SKIP = new Set(['на', 'біля', 'в', 'у', 'вул', 'вулиця', 'просп', 'проспект']);
+function searchPois(qn, D) {
+  const P = S.pois; if (!P) return [];
+  const words = qn.split(/[\s.,№#]+/).filter(Boolean);
+  const hint = new Set(); const toks = [];
+  for (const w of words) { if (POI_HINT[w]) POI_HINT[w].forEach(k => hint.add(k)); else if (!POI_SKIP.has(w)) toks.push(w); }
+  if (!toks.length && !hint.size) return [];
+  if (toks.length && toks.join('').length < 2) return [];
+  const kc = P.kinds.map(k => k[0]);
+  const q = toks.join(' ');
+  const res = [];
+  for (let i = 0; i < P.n; i++) {
+    const kind = kc[P.k[i]];
+    if (!toks.length && !hint.has(kind)) continue;
+    const n = P.nn[i];
+    let ok = true;
+    for (const t of toks) { if (!n.includes(t)) { ok = false; break; } }
+    if (!ok) continue;
+    const d = D(P.x[i], P.y[i]);
+    const exact = !toks.length ? 1 : n === q ? 0 : n.startsWith(q) ? 1 : 2;
+    const score = exact * 10 + P.kinds[P.k[i]][2] * 1.5 - (hint.has(kind) ? 8 : 0) + d / 3000;
+    res.push({ i, d, score });
+  }
+  // мало збігів — уточнюємо на ходу, багато — показуємо найкращі
+  res.sort((a, b) => a.score - b.score);
+  return res.slice(0, 15).map(({ i, d }) => {
+    const kind = kc[P.k[i]], label = P.kinds[P.k[i]][1];
+    return { kind: 'poi', pk: kind, icon: POI_ICON[kind] || '📍', name: P.name[i], x: P.x[i], y: P.y[i], d,
+      sub: label + (P.sub[i] ? ' · ' + P.sub[i] : ''), group: 'Місця' };
+  });
 }
 
 function fuelItem(f, d) {
@@ -1082,13 +1244,13 @@ function renderSearch() {
   const items = searchItems(q, S.searchTab);
   S._res = items;
   if (!items.length) {
-    $('addrList').innerHTML = `<div class="row"><div class="name" style="color:var(--muted)">${q.trim() ? 'Нічого не знайдено. Спробуйте «Хрещатик 22» або «ОККО».' : 'Почніть вводити адресу або назву'}</div></div>`;
+    $('addrList').innerHTML = `<div class="row"><div class="name" style="color:var(--muted)">${q.trim() ? 'Нічого не знайдено. Спробуйте «Хрещатик 22», «Миронівка» або «ОККО».' : 'Почніть вводити адресу, місто чи назву АЗС'}</div></div>`;
     return;
   }
   let html = '', group = '';
   items.forEach((r, k) => {
     if (r.group !== group) { group = r.group; html += `<div style="color:var(--muted);font-size:13px;margin:10px 0 2px">${group}</div>`; }
-    const icon = r.kind === 'fuel' ? '⛽' : r.kind === 'street' ? '🛣' : '🏠';
+    const icon = r.icon || (r.kind === 'fuel' ? '⛽' : r.kind === 'street' ? '🛣' : r.kind === 'place' ? '📍' : '🏠');
     const status = r.kind === 'fuel' ? `<div class="seg"><button data-st="ok" data-k="${k}" class="${S.fuelStatus[r.id]?.status === 'ok' ? 'on ok' : ''}">є</button><button data-st="bad" data-k="${k}" class="${S.fuelStatus[r.id]?.status === 'bad' ? 'on bad' : ''}">нема</button></div>` : '';
     html += `<div class="row"><div class="name">${icon} ${r.name}<small>${r.sub} · ${fmtDist(r.d)}</small></div>${status}<button data-show="1" data-k="${k}" style="flex:none">👁</button><button data-go="1" data-k="${k}" style="flex:none">Маршрут</button></div>`;
   });
@@ -1149,7 +1311,7 @@ $('addrList').addEventListener('click', (e) => {
     return;
   }
   closeSheets();
-  S.target = { kind: r.kind, id: r.id, x: r.x, y: r.y, name: r.name };
+  S.target = { kind: r.kind, id: r.id, x: r.x, y: r.y, name: r.name, icon: r.icon };
   if (b.dataset.show !== undefined) {
     S.follow = false; S.view.cx = r.x; S.view.cy = r.y; S.view.scale = Math.max(S.view.scale, 1.8);
     draw(); toast(r.name);
@@ -1160,7 +1322,51 @@ $('addrList').addEventListener('click', (e) => {
 });
 
 $('btnLocateNet').addEventListener('click', () => { closeSheets(); findMe(true); });
-$('btnVoice').addEventListener('click', () => { S.voice.setEnabled(!S.voice.enabled); S.voice.warmup(); toast(S.voice.enabled ? (S.voice.hasUk ? 'Голос увімкнено' : 'Голос увімкнено, але українського голосу в системі немає — буде англійський') : 'Голос вимкнено'); $('voiceState').textContent = S.voice.enabled ? 'увімкнено' : 'вимкнено'; });
+// Кнопка звуку на карті: один дотик — наступний режим (голос → сигнали → тиша).
+const SOUND_ICON = { voice: '🔊', chime: '🔔', off: '🔇', system: '🗣' };
+function refreshSoundBtn() {
+  if (!S.voice) return;
+  const b = $('btnSound'); if (b) b.textContent = SOUND_ICON[S.voice.mode] || '🔊';
+  const vs = $('voiceState'); if (vs) vs.textContent = VOICE_MODES[S.voice.mode];
+  const sp = $('speakerState'); if (sp) sp.textContent = S.voice.status();
+}
+// Пробна фраза в новому режимі — щоб одразу чути, що звук іде і музика не зупиняється
+function voiceSample() {
+  const v = S.voice;
+  if (v.mode === 'voice') {
+    v.loadPack().then(() => v._loadPart(0)).then(() => {
+      refreshSoundBtn();
+      if (!v.playKeys(['voice_on'])) toast(v.pack ? 'Голос ще завантажується — поки що сигнали' : 'Готового голосу ще немає на сайті — поки що сигнали', 4000);
+    });
+  } else if (v.mode === 'chime') v.chime('right');
+  else if (v.mode === 'system') setTimeout(() => v.say('Через двісті метрів праворуч', 'test' + Date.now()), 300);
+}
+function voiceTip() {
+  try { if (localStorage.getItem('navi.voiceTip') === '1') return; localStorage.setItem('navi.voiceTip', '1'); } catch { }
+  setTimeout(() => toast('Голос накладається на музику й не зупиняє її. Якщо телефон на беззвучному — iPhone підказки глушить', 6000), 2600);
+}
+$('btnSound')?.addEventListener('click', () => {
+  const m = S.voice.nextQuick(); S.voice.warmup(); refreshSoundBtn();
+  toast(m === 'voice' ? '🔊 Голос поверх музики' : m === 'chime' ? '🔔 Сигнали — музика грає, підказки на екрані' : '🔇 Тиша — лише екран', 2500);
+  voiceSample(); if (m === 'voice') voiceTip();
+});
+$('btnVoice').addEventListener('click', () => {
+  const m = S.voice.nextMode(); S.voice.warmup(); refreshSoundBtn();
+  if (m === 'voice') toast('Голос поверх музики', 2500);
+  else if (m === 'chime') toast('Сигнали: праворуч — два тони вгору, ліворуч — вниз. Музика не зупиняється', 5000);
+  else if (m === 'system') toast(S.voice.hasUk ? 'Голос iPhone: називає вулиці, але ставить музику на паузу' : 'Голос iPhone (українського в системі немає — буде англійський). Музику ставить на паузу', 5000);
+  else toast('Підказки вимкнено');
+  voiceSample();
+});
+$('btnSpeaker')?.addEventListener('click', async () => {
+  const v = S.voice; S.voice.warmup();
+  await v.loadPack();
+  if (!v.pack) { toast('Готового голосу ще немає на сайті', 3000); refreshSoundBtn(); return; }
+  const sp = v.nextSpeaker(); refreshSoundBtn();
+  if (v.mode !== 'voice') { v.setMode('voice'); refreshSoundBtn(); }
+  toast('Диктор: ' + sp.label, 2000);
+  await v._loadPart(0); refreshSoundBtn(); v.playKeys(['voice_on']);
+});
 function updateTrafficInfo() {
   const st = S.traffic.stats();
   $('trafficInfo').textContent = st.edges ? `${st.edges} ділянок, ${st.hours.toFixed(1)} год поїздок` : 'ще нічого не записано';
@@ -1221,7 +1427,8 @@ function updateTrailInfo() {
     'wakeLock: ' + ('wakeLock' in navigator ? 'є' : 'нема') + ' · екран: ' + Awake.mode,
     'дані: граф ' + (S.graph ? 'є' : 'нема') + ', будинки ' + (S.bld ? 'є' : (S.bldLoading ? 'вантажаться' : 'НЕМА')) + ', місцевості ' + (S.places ? 'є' : 'нема'),
     'датчики руху: ' + (S.motionOn ? 'є' : 'нема') + ' · джерело: ' + (S.engine?.state?.source || '—'),
-    'звук: ' + audioSessionInfo() + ' (ambient — музика грає, transient — стишується на час підказки)',
+    'звук: ' + audioSessionInfo() + ' (ambient — музика грає) · ' + (S.voice ? VOICE_MODES[S.voice.mode] + ' · ' + S.voice.status() : '—'),
+    'місця: ' + (S.pois ? S.pois.n + ' (' + S.pois.built + ')' : 'немає') + ', смуги: ' + (S.lanes ? S.lanes.n : 'немає'),
     (() => { const n10 = S.fixLog.filter(r => r[1] !== '' && Date.now() - r[0] < 600000); const acc = n10.map(r => r[3]).sort((a, b) => a - b);
       return `позиція: останній фікс ${S.lastAnyFixAt ? Math.round((Date.now() - S.lastAnyFixAt) / 1000) + ' с тому, ±' + Math.round(S.lastFixAcc) + ' м' : 'ще не було'}; за 10 хв ${n10.length} фіксів` + (acc.length ? `, похибка медіана ${acc[acc.length >> 1]} м` : '') + (S.lastGeoErr ? `; помилка: ${S.lastGeoErr.slice(0, 60)}` : ''); })(),
     'рушій пошуку: ' + (window.NAVI_RLVL >= 1 ? 'JS (запасний)' : 'WebAssembly — ' + (S.wasmState || '—') + (S.wasm ? `, ${S.wasm.memoryMB} МБ` : '')) + (S.engineUsed ? ` · востаннє: ${S.engineUsed}` : ''),
@@ -1309,6 +1516,16 @@ $('alarmLogChip')?.addEventListener('click', async () => {
 });
 function updateAlarmLogChip(st) {
   const now = Date.now();
+  // під час маршруту — коротко голосом, коли супутники зникли (наосліп) і коли повернулись (не частіше раз на 10 хв)
+  if (S.routeInfo && S.voice && st.source && st.source !== S._vSrc) {
+    if (st.source === 'dr' && S._vSrc && now - (S._vLost || 0) > 600000) { S._vLost = now; S._blindT = now; S.voice.say('Сигнал супутників зник, веду за датчиками', 'gpslost', 0, ['gps_lost']); }
+    else if (st.source === 'dr' && !S._blindT) S._blindT = now;
+    if (st.source === 'gps') {
+      if (S._blindT && now - S._blindT > 60000 && now - (S._vBack || 0) > 600000) { S._vBack = now; S.voice.say('Супутники знову на звʼязку', 'gpsback', 0, ['gps_back']); }
+      S._blindT = 0;
+    }
+    S._vSrc = st.source;
+  }
   if (st.source && st.source !== 'gps' && st.source !== 'none') { S.noGpsSince = S.noGpsSince || now; if (now - S.noGpsSince > 60000 && !S.alarmShared) { try { localStorage.setItem('navi.alarmLog', '1'); } catch { } } }
   else if (st.source === 'gps') { S.noGpsSince = 0; S.alarmShared = false; }
   let flag = false; try { flag = localStorage.getItem('navi.alarmLog') === '1'; } catch { }
@@ -1376,6 +1593,7 @@ function updateStatus() {
   $('dotGps').className = 'dot ' + (st.gps === 'ok' ? 'ok' : st.gps === 'weak' || st.gps === 'net' || st.gps === 'wifi' ? 'warn' : st.gps === 'rejected' || st.gps === 'jammed' || st.gps === 'lost' ? 'bad' : '');
   let modeTxt = { init: 'немає позиції', hint: 'уточніть «Я тут»', calibrating: 'калібрую осі…', tracking: 'веду' }[st.mode] || st.mode;
   if (st.mode === 'tracking') modeTxt = st.source === 'gps' ? 'веду по GPS' : st.source === 'wifi' ? 'веду по Wi-Fi/мережі'
+    : st.routeLock ? 'наосліп: веду по маршруту, звіряю на поворотах'
     : st.coasting ? 'наосліп: за останньою швидкістю'
     : st.handled ? 'наосліп: телефон у руках — повороти не рахую'
     : st.stopped ? 'наосліп: стоїмо' : 'наосліп: датчики + карта';
@@ -1450,7 +1668,11 @@ function loop(now) {
   updateTrafficInfo();
   S.engine = new NavEngine(S.graph, { motion: { gravitySign: IS_IOS ? -1 : 1 } });
   if (real) { for (const f of geoQueue.splice(0)) S.engine.pushGps(f); if (S.engine.state.xy) S.follow = true; } else geoQueue.length = 0;
-  S.voice = new Voice(); $('voiceState').textContent = S.voice.enabled ? 'увімкнено' : 'вимкнено';
+  S.voice = new Voice(); refreshSoundBtn();
+  if (S.voice.mode === 'voice') S.voice.loadPack().then(refreshSoundBtn);
+  // перший дотик до екрана «розблоковує» звук (iOS): і для голосу, і для сигналів
+  addEventListener('touchend', () => S.voice.warmup(), { once: true, capture: true });
+  addEventListener('click', () => S.voice.warmup(), { once: true, capture: true });
   // центр карти: остання збережена позиція, інакше опорна точка (центр Києва) або середина тестового міста
   const saved = JSON.parse(localStorage.getItem('navi.view') || 'null');
   if (saved && real) { S.view.cx = saved.cx; S.view.cy = saved.cy; S.view.scale = saved.scale; }
@@ -1475,4 +1697,5 @@ function loop(now) {
   const seen = localStorage.getItem('navi.seen');
   if (!seen) { hint('Застосунок уже шукає вас. Торкніться екрана — увімкнуться датчики руху, і він вестиме по них і по карті, навіть коли GPS глушать. «Пошук» — адреси та АЗС.'); localStorage.setItem('navi.seen', '1'); setTimeout(() => hint(''), 14000); }
 })();
+if (/[?&]t=1\b/.test(location.search)) window.__S = S;   // лише для автоматичних перевірок
 window.NAVI_BOOTED = 1;   // сторожу в index.html: модулі завантажились і код запустився
