@@ -93,6 +93,6 @@ export function lanesHtml(info) {
     });
     // гаряча стрілка — зверху, щоб її не перекривали
     paths.sort((a, b) => (a.includes('class="on"') ? 1 : 0) - (b.includes('class="on"') ? 1 : 0));
-    return `<svg class="lane${on ? ' act' : ''}" viewBox="0 0 24 34" width="30" height="42">${paths.join('')}</svg>`;
+    return `<svg class="lane${on ? ' act' : ''}" viewBox="0 0 24 34" width="26" height="36">${paths.join('')}</svg>`;
   }).join('');
 }

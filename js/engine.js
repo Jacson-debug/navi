@@ -497,12 +497,21 @@ export class NavEngine {
     // Після довгої перерви (РЕБ) перший же «точний» фікс не приймаємо наосліп: підміна часто
     // стрибає по кілометру щосекунди. Приймаємо, лише коли два фікси поспіль узгоджені між собою.
     const cand = this.prevCand; this.prevCand = { t: fix.t, xy, acc };
-    if (plausible && (!this.lastGoodGps || fix.t - this.lastGoodGps.t > 30) && this.pf.p.length && this.state.xy) {
+    // Wi-Fi-позицію РЕБ не підробляє (її рахують за точками доступу): її приймаємо одразу, якщо вона
+    // узгоджена з вежами або з нашою власною оцінкою. У журналі 01.12 через це правило добрий фікс
+    // ±52 м відкидався, і точка ще ~30 с стояла на старому місці.
+    const wifiOk = kind === 'wifi' && ((this.lastNet && fix.t - this.lastNet.t < 90 && dist(xy, this.lastNet.xy) < this.lastNet.acc + 2 * acc + 300)
+      || (this.state.xy && dist(xy, this.state.xy) < Math.max(400, (this.state.spread || 0) + 2 * acc)));
+    if (plausible && !wifiOk && (!this.lastGoodGps || fix.t - this.lastGoodGps.t > 30) && this.pf.p.length && this.state.xy) {
       if (!cand || fix.t - cand.t > 15 || dist(xy, cand.xy) > 35 * Math.max(0.5, fix.t - cand.t) + acc + cand.acc + 20) plausible = false;
     }
     // Перехресна перевірка вежами: РЕБ підміняє супутниковий сигнал, але не вежі зв'язку.
+    // Вежі могли бути й хвилину тому — за цей час авто проїхало до ~20 м/с. А якщо фікс збігається з нашою
+    // власною оцінкою — це не підміна.
     if (plausible && kind === 'gnss' && this.lastNet && fix.t - this.lastNet.t < 180) {
-      if (dist(xy, this.lastNet.xy) > this.lastNet.acc + 3 * acc + 300) { plausible = false; this.state.spoofByNet = true; }
+      const tol = this.lastNet.acc + 3 * acc + 300 + 20 * Math.max(0, fix.t - this.lastNet.t);
+      const onTrack = this.state.xy && dist(xy, this.state.xy) < 150 + 2 * acc + Math.min(300, this.state.spread || 0);
+      if (dist(xy, this.lastNet.xy) > tol && !onTrack) { plausible = false; this.state.spoofByNet = true; }
     }
     if (!plausible) {
       this.gpsTrust = Math.max(0, this.gpsTrust - 0.4);

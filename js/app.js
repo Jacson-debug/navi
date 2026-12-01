@@ -262,11 +262,49 @@ function worldToScreen(x, y) {
     const rx = dx * c + dy * s, ry = -dx * s + dy * c;
     dx = rx; dy = ry;
   }
-  return [w / 2 + dx, h * (v.rotate ? PUCK_Y : 0.5) + dy];
+  const A = anchorPx(w, h);
+  return [A[0] + dx, A[1] + dy];
+}
+// Де на екрані «я» (центр огляду): у вільній від плашок частині карти. Курс угору — низько, щоб бачити
+// дорогу попереду; північ угору — зсуваємо проти руху, щоб попереду було більше карти.
+function anchorPx(w, h) {
+  const a = S.anch;
+  return a ? [a[0] * DPR, a[1] * DPR] : [w / 2, h * (S.view.rotate ? PUCK_Y : 0.5)];
+}
+const FREE = { t: 0, top: 0, bot: 0 };
+function freeArea() {
+  const now = performance.now();
+  if (now - FREE.t > 400) {
+    FREE.t = now;
+    let top = 0;
+    for (const el of document.querySelectorAll('.top > *')) { const r = el.getBoundingClientRect(); if (r.height > 0 && r.width > 0 && r.bottom > top) top = r.bottom; }
+    let bot = innerHeight;
+    for (const el of document.querySelectorAll('.bottom button')) { const r = el.getBoundingClientRect(); if (r.height > 0) bot = Math.min(bot, r.top); }
+    FREE.top = Math.min(top, innerHeight * 0.5); FREE.bot = Math.max(FREE.top + 160, bot);
+  }
+  return FREE;
+}
+function updateAnchor(st) {
+  const W = innerWidth, H = innerHeight;
+  if (!S.anch) S.anch = [W / 2, H * (S.view.rotate ? PUCK_Y : 0.5)];
+  if (!S.follow) return;                          // тягнемо карту пальцем — центр не рухаємо
+  const F = freeArea(), fh = F.bot - F.top;
+  let tx = W / 2, ty;
+  if (S.view.rotate) ty = F.top + 0.8 * fh;
+  else {
+    ty = (F.top + F.bot) / 2;
+    if (st && st.xy && st.speed > 2 && st.heading != null) {
+      const sh = 0.27 * fh, hd = st.heading;
+      tx = Math.max(W * 0.28, Math.min(W * 0.72, W / 2 - Math.sin(hd) * sh * 0.8));
+      ty += Math.cos(hd) * sh;
+    }
+  }
+  S.anch[0] += (tx - S.anch[0]) * 0.05; S.anch[1] += (ty - S.anch[1]) * 0.05;
 }
 function screenToWorld(sx, sy) {
   const v = S.view, w = canvas.width, h = canvas.height;
-  let dx = sx * DPR - w / 2, dy = sy * DPR - h * (v.rotate ? PUCK_Y : 0.5);
+  const A = anchorPx(w, h);
+  let dx = sx * DPR - A[0], dy = sy * DPR - A[1];
   const a = viewAngle();
   if (a) {
     const c = Math.cos(a), s = Math.sin(a);
@@ -302,10 +340,10 @@ function draw() {
     ctx.stroke();
   } else
   for (let lvl = minLevel; lvl <= 5; lvl++) {
-    ctx.strokeStyle = '#2a3542'; ctx.lineWidth = widthFor(lvl) + 2 * DPR; ctx.beginPath();
+    ctx.strokeStyle = '#1b2430'; ctx.lineWidth = widthFor(lvl) + 2 * DPR; ctx.beginPath();
     for (let i = 0; i < ids.length; i++) if (g.level(ids[i]) === lvl) drawEdge(ids[i]);
     ctx.stroke();
-    ctx.strokeStyle = lvl >= 4 ? '#6f8299' : '#55657a'; ctx.lineWidth = widthFor(lvl); ctx.beginPath();
+    ctx.strokeStyle = lvl >= 4 ? '#9aaec4' : lvl >= 3 ? '#8195ab' : '#6c7f95'; ctx.lineWidth = widthFor(lvl); ctx.beginPath();
     for (let i = 0; i < ids.length; i++) if (g.level(ids[i]) === lvl) drawEdge(ids[i]);
     ctx.stroke();
   }
@@ -1425,9 +1463,9 @@ function applyAutoZoom(speed) {
   if (gesture && gesture.pts && gesture.pts.size) return;          // поки палець на екрані — не лізем
   if (Date.now() - (S.lastManualZoom || 0) < 10000) return;        // після ручного зуму даємо 10 с
   const ahead = Math.max(400, Math.min(2500, speed * LOOKAHEAD_S));
-  const cssH = canvas.height / DPR;
-  const frac = S.view.rotate ? PUCK_Y : 0.5;
-  const target = clampScale(cssH * frac / ahead);
+  // скільки екрана над «я» видно між плашками
+  const F = freeArea(), ay = S.anch ? S.anch[1] : innerHeight / 2;
+  const target = clampScale(Math.max(120, ay - F.top) / ahead);
   S.view.scale += (target - S.view.scale) * 0.04;                  // плавно, без ривків
 }
 
@@ -1580,6 +1618,7 @@ let whereCache = { t: 0, text: '' };
 function updateWhere() {
   const st = S.engine?.state;
   const el = $('where');
+  el.classList.toggle('hide', $('turn').classList.contains('show'));
   if (!st || !st.xy) { el.innerHTML = ''; return; }
   const now = Date.now();
   if (now - whereCache.t < 1500) { el.innerHTML = whereCache.text ? `<span>${whereCache.text}</span>` : ''; return; }
@@ -1616,17 +1655,17 @@ function updateStatus() {
     weak: 'Wi-Fi / слабкий сигнал', lost: 'Сигналу позиції нема',
     net: netAcc ? `Мережа зв'язку ±${netAcc}` : "Мережа зв'язку",
     coarse: st.hint ? `Лише приблизно ±${(st.hint.acc / 1000).toFixed(1)} км` : 'Лише приблизно',
-    rejected: st.spoofByNet ? 'ПІДМІНА (не збігається з мережею)' : 'ПІДМІНА — ігнорую',
+    rejected: 'GPS підмінений',
     jammed: netAcc ? `GPS глушиться · мережа ±${netAcc}` : 'GPS глушиться',
   }[st.gps] || '—';
   $('txtGps').textContent = gpsTxt + (st.gps === 'ok' ? '' : ageTxt);
   $('dotGps').className = 'dot ' + (st.gps === 'ok' ? 'ok' : st.gps === 'weak' || st.gps === 'net' || st.gps === 'wifi' ? 'warn' : st.gps === 'rejected' || st.gps === 'jammed' || st.gps === 'lost' ? 'bad' : '');
   let modeTxt = { init: 'немає позиції', hint: 'уточніть «Я тут»', calibrating: 'калібрую осі…', tracking: 'веду' }[st.mode] || st.mode;
   if (st.mode === 'tracking') modeTxt = st.source === 'gps' ? 'веду по GPS' : st.source === 'wifi' ? 'веду по Wi-Fi/мережі'
-    : st.routeLock ? 'наосліп: веду по маршруту, звіряю на поворотах'
-    : st.coasting ? 'наосліп: за останньою швидкістю'
-    : st.handled ? 'наосліп: телефон у руках — повороти не рахую'
-    : st.stopped ? 'наосліп: стоїмо' : 'наосліп: датчики + карта';
+    : st.routeLock ? 'наосліп · по маршруту'
+    : st.coasting ? 'наосліп · за швидкістю'
+    : st.handled ? 'наосліп · телефон у руках'
+    : st.stopped ? 'наосліп · стоїмо' : 'наосліп · датчики';
   if (!st.xy && st.spoof) modeTxt = 'GPS підмінено — вкажіть себе «Я тут»';
   $('txtMode').textContent = modeTxt;
   $('dotMode').className = 'dot ' + (st.mode === 'tracking' ? (st.source === 'gps' ? 'ok' : 'warn') : st.mode === 'calibrating' ? 'warn' : '');
@@ -1647,6 +1686,7 @@ function updateStatus() {
       const a = 1 - Math.exp(-dtd / 0.3); S.disp = [S.disp[0] + dx * a, S.disp[1] + dy * a];
     }
   } else S.disp = null;
+  updateAnchor(st);
   if (S.follow && st.xy) { const d = S.disp || st.xy; S.view.cx += (d[0] - S.view.cx) * 0.3; S.view.cy += (d[1] - S.view.cy) * 0.3; applyAutoZoom(st.speed); }
   else if (S.follow && st.hint && !S.hintShown) {
     // показуємо коло цілком, щоб було видно, про яку частину області йдеться
