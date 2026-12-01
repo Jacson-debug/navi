@@ -859,6 +859,7 @@ function updateMotionChip() {
   const c = $('motionChip'); if (!c) return;
   c.style.display = (S.sensorsOn && !S.motionOn && motionNeedsPermission()) ? '' : 'none';
 }
+$('awakeChip')?.addEventListener('click', () => { Awake._ensure(true).then(() => { if (Awake.mode === 'lock') toast('Екран не згасне'); }); });
 $('motionChip')?.addEventListener('click', async () => { const ok = await enableMotion({}); if (ok) toast('Датчики руху увімкнено'); updateMotionChip(); });
 
 function markRunning(on) {
@@ -1033,29 +1034,47 @@ let wakeLock = null;
 const KEEP_VIDEO = 'keep.mp4';   // окремий файл: data-URI-медіа на iPhone нестабільне
 const Awake = {
   lock: null, video: null, mode: 'off', timer: null,
+  // iOS після повернення в застосунок (з іншої програми, з головного екрана) не дає знову взяти
+  // утримання без дотику (WebKit: NotAllowedError). Тому: пробуємо часто, а ще — на кожен дотик
+  // до екрана, і поки утримання нема, показуємо помітну кнопку «торкніться».
   async on() {
-    if (!this.timer) this.timer = setInterval(() => { if (S.sensorsOn && document.visibilityState === 'visible') this._ensure(); }, 15000);
+    if (!this.timer) this.timer = setInterval(() => { if (S.sensorsOn && document.visibilityState === 'visible') this._ensure(); }, 5000);
     if (!this._vis) {
       this._vis = true;
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible' && S.sensorsOn) this._ensure();
       });
+      addEventListener('pointerdown', () => { if (S.sensorsOn && !(this.lock && !this.lock.released)) this._ensure(true); }, true);
     }
     await this._ensure();
     return this.mode;
   },
-  async _ensure() {
-    if (this.lock && !this.lock.released) return;
+  async _ensure(byTouch = false) {
+    if (this.lock && !this.lock.released) { this._chip(); return; }
     if ('wakeLock' in navigator) {
       try {
         this.lock = await navigator.wakeLock.request('screen');
-        this.lock.addEventListener('release', () => { this.lock = null; });
-        this.mode = 'lock';
+        this.lock.addEventListener('release', () => {
+          this.lock = null; this.mode = this.video && !this.video.paused ? 'video' : 'off'; this.lost = (this.lost || 0) + 1;
+          if (S.sensorsOn && document.visibilityState === 'visible') this._ensure();
+          this._chip();
+        });
+        this.mode = 'lock'; this.err = '';
         this._videoOff();
+        this._chip();
         return;
-      } catch (e) { this.lock = null; }
+      } catch (e) { this.lock = null; this.err = e.name || 'помилка'; }
     }
     this._videoOn();
+    this._chip();
+    if (byTouch && 'wakeLock' in navigator && !this._warned) {
+      this._warned = true;
+      toast('iPhone не дає тримати екран увімкненим — можливо, через режим енергозбереження. Вимкніть його або поставте «Автоблокування: ніколи»', 6000);
+    }
+  },
+  _chip() {
+    const c = $('awakeChip'); if (!c) return;
+    c.style.display = (S.sensorsOn && this.mode !== 'lock' && 'wakeLock' in navigator) ? '' : 'none';
   },
   _videoOn() {
     if (SAFE) return;
@@ -1076,7 +1095,7 @@ const Awake = {
     this.video.play().then(() => { this.mode = 'video'; }).catch(() => { this.mode = 'off'; });
   },
   _videoOff() { if (this.video) { this.video.pause(); } },
-  off() { try { this.lock?.release(); } catch (e) {} this.lock = null; this._videoOff(); this.mode = 'off'; clearInterval(this.timer); this.timer = null; }
+  off() { try { this.lock?.release(); } catch (e) {} this.lock = null; this._videoOff(); this.mode = 'off'; clearInterval(this.timer); this.timer = null; this._chip(); }
 };
 async function requestWakeLock() { return Awake.on(); }
 
@@ -1435,7 +1454,7 @@ function updateTrailInfo() {
   const env = [
     navigator.standalone ? 'з екрана Домівка' : 'у браузері',
     `${screen.width}×${screen.height}@${window.devicePixelRatio}`,
-    'wakeLock: ' + ('wakeLock' in navigator ? 'є' : 'нема') + ' · екран: ' + Awake.mode,
+    'wakeLock: ' + ('wakeLock' in navigator ? 'є' : 'нема') + ' · екран: ' + Awake.mode + (Awake.lost ? ' · втрат ' + Awake.lost : '') + (Awake.err ? ' · ' + Awake.err : '') + (S.engine?.state?.holds ? ' · утримань на зупинці ' + S.engine.state.holds : ''),
     'дані: граф ' + (S.graph ? 'є' : 'нема') + ', будинки ' + (S.bld ? 'є' : (S.bldLoading ? 'вантажаться' : 'НЕМА')) + ', місцевості ' + (S.places ? 'є' : 'нема'),
     'датчики руху: ' + (S.motionOn ? 'є' : 'нема') + ' · джерело: ' + (S.engine?.state?.source || '—'),
     'звук: ' + audioSessionInfo() + ' (ambient — музика грає) · ' + (S.voice ? VOICE_MODES[S.voice.mode] + ' · ' + S.voice.status() : '—'),
