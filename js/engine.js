@@ -67,12 +67,48 @@ export class NavEngine {
     this._yawHist = this._yawHist || [];
     this._yawHist.push([sample.t, this.gyroHeading]);
     while (this._yawHist.length && sample.t - this._yawHist[0][0] > 8) this._yawHist.shift();
-    if (this.rl && !r.handled && Math.abs(r.yawRate) < 0.08 && sample.t - (this._lastTurnT || -1e9) > 5 && this._yawHist.length > 10) {
+    if ((this.rl || this.state.source === 'wifi') && !r.handled && Math.abs(r.yawRate) < 0.08 && sample.t - (this._lastTurnT || -1e9) > 5 && this._yawHist.length > 10) {
       const d = this.gyroHeading - this._yawHist[0][1];
-      if (Math.abs(d) > 0.7) { this._lastTurnT = sample.t; this._turnMoveT = now; this._yawHist.length = 0; this._rlTurn(-d); }
+      if (Math.abs(d) > 0.7) {
+        this._lastTurnT = sample.t; this._yawHist.length = 0;
+        if (this.rl) { this._turnMoveT = now; this._rlTurn(-d); }
+        else this._snapTurn(-d);
+      }
     }
     this.state.stopped = r.stationary;
     this.state.handled = !!r.handled;
+    // Стоїмо з працюючим двигуном? Дивимось на тремтіння без постійної складової (зсув датчика його
+    // не псує): на ходу дорога трусить у рази сильніше, ніж двигун на світлофорі. Еталон «у русі» вчимо,
+    // коли рух достовірний: GPS-швидкість або швидкість із повороту.
+    if (sample.lin && sample.gyro) {
+      const w = this._vibWin || (this._vibWin = []);
+      w.push(sample.lin); if (w.length > 50) w.shift();
+      if (w.length >= 20) {
+        let mx = 0, my = 0, mz = 0; for (const v of w) { mx += v[0]; my += v[1]; mz += v[2]; }
+        const n = w.length; mx /= n; my /= n; mz /= n;
+        let vv = 0; for (const v of w) vv += (v[0] - mx) ** 2 + (v[1] - my) ** 2 + (v[2] - mz) ** 2;
+        const vib = Math.sqrt(vv / n), gyr = Math.hypot(sample.gyro[0], sample.gyro[1], sample.gyro[2]);
+        this._vibStd = vib;
+        const trusty = (this.state.source === 'gps' && this.vMeas > 6) || (r.vTurn != null && r.vTurn > 5);
+        if (trusty && !r.handled) this._vibRef = this._vibRef == null ? vib : this._vibRef * 0.995 + vib * 0.005;
+        const thr = this._vibRef != null ? Math.max(0.05, 0.4 * this._vibRef) : 0.15;
+        const quiet = vib < thr && gyr < 0.08 && !r.handled;
+        this._idleT = quiet ? (this._idleT || 0) + r.dt : 0;
+        this._idle = this._idleT > 2;
+      }
+    }
+    // Момент рушання після зупинки: Wi-Fi ще 10–20 с «бачить» стоянку, а авто вже їде.
+    const stopNow = r.stationary || !!this._idle;
+    if (this._wasStopped && !stopNow) this._startT = now;
+    if (stopNow) this._startT = 0;
+    this._wasStopped = stopNow;
+    this._imuV = r.speed || 0;     // інтегратор щойно обнулився на зупинці — на перших секундах розгону він точний
+    // Курс гіроскопа за останні секунди — щоб між рідкими Wi-Fi-фіксами вибрати вулицю на перехресті.
+    if (!r.handled) {
+      const ring = this._yawRing || (this._yawRing = []);
+      ring.push([now, this.gyroHeading]);
+      while (ring.length && now - ring[0][0] > 10) ring.shift();
+    }
     const src = this.state.source;
     const gpsFresh = src === 'gps' && now - this.lastGnssWall < 2.5;
     const vBase = this._driveSpeed(now, r.stationary);
@@ -111,6 +147,9 @@ export class NavEngine {
     const age = this.vMeasT ? now - this.vMeasT : 1e9;
     if (src === 'gps' && age < 3) return this.vMeas;
     if (src === 'wifi' && age < 15) {
+      if (this._idle && this._sensorsLive(now)) return 0;
+      const sv = this._startV(now);
+      if (sv !== null && (this._wifiStill || this.vMeas < sv)) return sv;
       return this._wifiStill ? 0 : this.vMeas;
     }
     // Наосліп рух вигадувати не можна: без доказу, що авто їде (виміряна швидкість за останні 2 хв
@@ -124,6 +163,71 @@ export class NavEngine {
     const last = this.vMeas > 2 ? this.vMeas : prior;
     const w = Math.exp(-age / 120);
     return w * last + (1 - w) * prior;
+  }
+
+  // Швидкість у перші секунди після рушання (світлофор), поки Wi-Fi ще не побачив руху. null — не рушали.
+  // Інтегратор прискорення щойно обнулився й відкалібрувався на зупинці, тож на 10–20 с йому можна вірити;
+  // якщо напрям «вперед» ще не вивчений — обережний розгін ~0.8 м/с².
+  _startV(now) {
+    if (!this._startT || this.state.stopped || this._idle || this.state.handled || !this._sensorsLive(now)) return null;
+    const ts = now - this._startT;
+    if (ts < 1.2 || ts > 20) return null;
+    const lvl = this.state.edge ? this.g.level(this.state.edge.id) : 3;
+    const prior = TYPICAL_SPEED[lvl] || 11;
+    const imuOk = this.motion.fwd && (this.motion.fwdConfidence || 0) >= 0.5;
+    const v = imuOk ? Math.min(this._imuV || 0, prior * 1.2) : Math.min(0.6 * prior, 1 + 0.8 * (ts - 1.2));
+    return Math.max(0.5, v);
+  }
+  // Зміна курсу за гіроскопом за останні sec секунд (рад, + = праворуч). null — немає даних.
+  _yawChange(sec, now = this.now()) {
+    const ring = this._yawRing; if (!ring || ring.length < 5 || !this._sensorsLive(now)) return null;
+    let i = 0; while (i < ring.length - 1 && now - ring[i][0] > sec) i++;
+    if (now - ring[i][0] < sec * 0.5) return null;
+    return -(ring[ring.length - 1][1] - ring[i][1]);
+  }
+  // Гіроскоп бачив завершений поворот, а точка між рідкими Wi-Fi-фіксами лишилась на старій вулиці
+  // (у моделі вона потім «їхала» далі на 100–200 м убік від справжньої) — переносимо її на вулицю
+  // з таким самим поворотом на найближчому перехресті.
+  _noteSnapHdg(now) {
+    const G = this.gpsSnap; if (!G || G.e < 0) return;
+    const h = this._snapHdg || (this._snapHdg = []);
+    if (!h.length || now - h[h.length - 1][0] > 0.5) h.push([now, this.g.hdg[G.e]]);
+    while (h.length && now - h[0][0] > 15) h.shift();
+  }
+  _snapTurn(cw) {
+    const G = this.gpsSnap, g = this.g, now = this.now();
+    if (!G || G.e < 0 || now - G.t > this.leadLostAfter) return;
+    const norm = (a) => { while (a > Math.PI) a -= 2 * Math.PI; while (a <= -Math.PI) a += 2 * Math.PI; return a; };
+    const old = (this._snapHdg || []).find(h => now - h[0] <= 12);
+    if (old && Math.abs(norm(g.hdg[G.e] - old[1]) - cw) < 0.6) return;      // прив'язка вже повернула
+    const h0 = old ? old[1] : g.hdg[G.e];
+    let best = null; const seen = new Set();
+    for (const c of g.edgesNear(G.xy, 150)) {
+      const id = c.edge.id;
+      if (Math.abs(norm(g.hdg[id] - h0)) > 0.6) continue;                    // під'їзд — уздовж старого курсу
+      const N = g.b[id]; if (seen.has(N)) continue; seen.add(N);
+      const dN = dist(g.nodeXY(N), G.xy); if (dN > 150) continue;
+      const outs = g.outEdges(N);
+      for (let k = 0; k < outs.length; k++) {
+        const e2 = outs[k]; if (e2 === g.rev[id]) continue;
+        const err = Math.abs(norm(g.hdg[e2] - g.hdg[id]) - cw); if (err > 0.6) continue;
+        const sc = err * 60 + dN;
+        if (!best || sc < best.sc) best = { sc, e2 };
+      }
+    }
+    if (!best) return;
+    const v = Math.max(2, this.state.speed || this.vMeas || 5);
+    const s0 = Math.min(g.len[best.e2], v * 3);
+    G.e = best.e2; G.s = s0; G.len = g.len[best.e2]; G.xy = g.pointOnEdge(best.e2, s0); G.hdg = null;
+    this.state.turnSnaps = (this.state.turnSnaps || 0) + 1;
+    this._noteSnapHdg(now);
+    this._updateEstimate();
+  }
+  _routeNext(e) {
+    const R = this.route; if (!R) return -1;
+    if (!R.idx) { R.idx = new Map(); R.edges.forEach((x, i) => { if (!R.idx.has(x)) R.idx.set(x, i); }); }
+    const i = R.idx.get(e);
+    return i != null && i + 1 < R.edges.length ? R.edges[i + 1] : -1;
   }
 
   // Чи є докази, що авто зараз їде: свіжа виміряна швидкість, або дорожня вібрація з телефоном,
@@ -309,7 +413,7 @@ export class NavEngine {
         // Та сама координата, що й щойно, без «розмивання» похибки — це «ви досі тут» (у приміщенні iOS
         // так і робить). Не новий рух, але й не «сигналу нема»: тримаємо Wi-Fi живим і кажемо «стоїмо».
         const L = this._lastNetFix;
-        if (L && L.key === key && acc <= L.acc * 1.3 + 5 && kind === 'wifi' && !this.state.spoof && !this._movingEvidence(nowW)) {
+        if (L && L.key === key && acc <= L.acc * 1.3 + 5 && kind === 'wifi' && !this.state.spoof && !this._movingEvidence(nowW) && this._startV(nowW) === null) {
           if (this.lastGoodGps) this.lastGoodGps.t = fix.t;      // місце підтверджене — це не «перерва»
           this.prevCand = { t: fix.t, xy: this.proj.toXY(fix.lat, fix.lon), acc };
           this.lastWifiWall = nowW; this.lastFixWall = nowW; L.acc = Math.min(L.acc, acc);
@@ -439,9 +543,38 @@ export class NavEngine {
       if (win.length >= 3 && win[win.length - 1].t - win[0].t >= 12) {
         const mid = (win[0].t + win[win.length - 1].t) / 2, a = win.filter(h => h.t <= mid), b = win.filter(h => h.t > mid);
         const c = (arr) => [arr.reduce((p, h) => p + h.xy[0], 0) / arr.length, arr.reduce((p, h) => p + h.xy[1], 0) / arr.length];
-        if (a.length && b.length && dist(c(a), c(b)) < Math.max(15, 0.35 * acc)) { this._wifiStill = true; vFix = 0; }
+        if (a.length && b.length && dist(c(a), c(b)) < Math.max(15, 0.35 * acc) && this._startV(this.now()) === null) { this._wifiStill = true; vFix = 0; }
       }
     } else this._wifiStill = false;
+    // Стоїмо (світлофор, затор): Wi-Fi-фікси «гуляють» на 50–150 м, і точку зносило на поперечну вулицю.
+    // Поки стоїмо — позицію тримаємо. Далекий фікс приймаємо, лише якщо другий поспіль показує те саме.
+    if (kind === 'wifi' && this.gpsSnap && this.gpsSnap.e >= 0 && this.state.source === 'wifi' && now - this.gpsSnap.t < this.leadLostAfter
+        && (((this.state.stopped || this._idle) && this._sensorsLive(now)) || this._wifiStill)) {
+      const dd = dist(xy, this.gpsSnap.xy), lim = Math.max(120, 1.5 * acc);
+      const hh = this.g.hdg[this.gpsSnap.e];
+      const ahead = (p) => (p[0] - this.gpsSnap.xy[0]) * Math.sin(hh) + (p[1] - this.gpsSnap.xy[1]) * Math.cos(hh);
+      // другий далекий фікс поспіль: або там само, де перший, або обидва далеко попереду (їдемо)
+      const far2 = dd >= lim && this._holdFar && fix.t - this._holdFar.t < 25
+        && (dist(this._holdFar.xy, xy) < Math.max(60, 0.8 * acc) || (ahead(xy) > 0.6 * lim && ahead(this._holdFar.xy) > 0.6 * lim));
+      if (!far2) {
+        this._holdFar = dd >= lim ? { t: fix.t, xy } : null;
+        // Уточнюємо лише вздовж своєї вулиці й потроху (фікси усереднюються), убік — ніколи.
+        if (dd < lim) {
+          const G = this.gpsSnap, e = G.e, h = this.g.hdg[e];
+          const along = (xy[0] - G.xy[0]) * Math.sin(h) + (xy[1] - G.xy[1]) * Math.cos(h);
+          const step = Math.max(-40, Math.min(40, 0.5 * along));
+          G.s = Math.max(0, Math.min(G.len, G.s + step));
+          G.xy = this.g.pointOnEdge(e, G.s);
+        }
+        this.gpsSnap.t = now; this._snapLag = 0; this._bigDisc = null;
+        this._setMeasuredSpeed(0, 'wifi');
+        this.state.hold = true; this.state.holds = (this.state.holds || 0) + 1;
+        this._updateEstimate();
+        return;
+      }
+      this._holdFar = null;
+    }
+    this.state.hold = false;
     const minSpan = kind === 'gnss' ? 0.3 : 4;
     // для Wi-Fi беремо найдавніший фікс у межах 25 с — шум ±65 м на 5 с дав би фантомні 40 км/год
     let ref = null;
@@ -516,18 +649,56 @@ export class NavEngine {
       let bb = null;
       // Напрямок руху: курс із фіксів або напрям «прогноз → фікс». На двосторонній вулиці це єдине,
       // що відрізняє «туди» від «назад» (у журналі точку інколи несло у зворотний бік).
-      const dirH = hdg !== null ? hdg : (dd > 40 ? Math.atan2(m.point[0] - pred[0], m.point[1] - pred[1]) : null);
+      let dirH = hdg !== null ? hdg : (dd > 40 ? Math.atan2(m.point[0] - pred[0], m.point[1] - pred[1]) : null);
+      // повільно — напрямок «прогноз → фікс» це шум фіксу, а не рух: тримаємось своєї вулиці,
+      // хіба що гіроскоп бачив поворот
+      if ((this.state.speed || 0) < 3) {
+        const yaw = this._yawChange(8, now);
+        dirH = this.g.hdg[this.gpsSnap.e] + (yaw !== null && Math.abs(yaw) > 0.6 ? yaw : 0);
+      }
+      // Убік (на поперечну чи сусідню вулицю) авто не перескакує: без повороту, який бачив гіроскоп,
+      // такий перехід приймаємо лише тоді, коли два фікси поспіль кажуть те саме. Раніше на світлофорі
+      // один «гулящий» фікс переносив точку на поперечну вулицю.
+      const G0 = this.gpsSnap.e, g = this.g, curH = g.hdg[G0];
+      const yawT = this._yawChange(12, now);
+      let bFree = null, bAny = null;
       for (const c of this.g.edgesNear(bxy, 40)) {
         let cost = c.d, ang = 0;
         if (dirH !== null) { ang = c.edge.hdg - dirH; while (ang > Math.PI) ang -= 2 * Math.PI; while (ang <= -Math.PI) ang += 2 * Math.PI; ang = Math.abs(ang); cost += ang * 40; }
-        if (ang < Math.PI / 2 && (c.edge.id === this.gpsSnap.e || this.g.a[c.edge.id] === this.g.b[this.gpsSnap.e] || c.edge.id === m.edge.id)) cost -= 15;
-        if (!bb || cost < bb.cost) bb = { cost, c };
+        if (ang < Math.PI / 2 && (c.edge.id === G0 || g.a[c.edge.id] === g.b[G0] || c.edge.id === m.edge.id)) cost -= 15;
+        const id = c.edge.id;
+        const connected = id === G0 || id === g.rev[G0] || g.a[id] === g.b[G0] || g.b[id] === g.a[G0] || g.a[id] === g.a[G0] || g.b[id] === g.b[G0];
+        let d = c.edge.hdg - curH; while (d > Math.PI) d -= 2 * Math.PI; while (d <= -Math.PI) d += 2 * Math.PI;
+        const axis = Math.min(Math.abs(d), Math.PI - Math.abs(d));          // кут між осями вулиць
+        const turnOk = yawT !== null && Math.abs(yawT) > 0.6 && Math.abs(d - yawT) < 0.9;
+        const lateral = !connected || (axis > 0.8 && !turnOk);
+        const o = { cost, c, lateral };
+        if (!bAny || cost < bAny.cost) bAny = o;
+        if (!lateral && (!bFree || cost < bFree.cost)) bFree = o;
       }
-      if (bb) m = bb.c;
+      if (bAny && bAny.lateral && (!bFree || bAny.cost < bFree.cost - 10)) {
+        const L = this._latCand;
+        const ok = L && fix.t - L.t < 20 && (L.e === bAny.c.edge.id || dist(L.pt, bAny.c.point) < 50);
+        this._latCand = ok ? null : { t: fix.t, e: bAny.c.edge.id, pt: bAny.c.point.slice() };
+        if (ok) m = bAny.c;
+        else if (bFree) m = bFree.c;
+        else {   // нічого «свого» поруч — лишаємось на своїй вулиці, зсуваючись лише вздовж неї
+          const G = this.gpsSnap, h = g.hdg[G0];
+          const along = (bxy[0] - G.xy[0]) * Math.sin(h) + (bxy[1] - G.xy[1]) * Math.cos(h);
+          const sN = Math.max(0, Math.min(G.len, G.s + along));
+          m = { edge: g.edge(G0), s: sN, point: g.pointOnEdge(G0, sN), d: 0 };
+          this.state.lateralHeld = (this.state.lateralHeld || 0) + 1;
+        }
+        if (!ok) this.state.lateralHeld = (this.state.lateralHeld || 0) + 1;
+      } else {
+        if (bAny && !bAny.lateral) this._latCand = null;
+        if (bAny) m = bAny.c;
+      }
     }
     this.gpsSnap = m
       ? { xy: m.point.slice(), e: m.edge.id, s: m.s, len: m.edge.len, hdg, acc, t: now, kind }
       : { xy: xy.slice(), e: -1, s: 0, len: 0, hdg, acc, t: now, kind };
+    this._noteSnapHdg(now);
     // Фікс приходить із запізненням (iOS ~0.5–1.5 с): одразу «доганяємо» його на цю відстань, інакше
     // точка щоразу відскакує назад і потім знову наздоганяє.
     this._snapLag = Math.max(0, Math.min(2, fix.lag ?? 0));
@@ -719,28 +890,33 @@ export class NavEngine {
     const src = this.state.source;
     if (!g || g.e < 0 || !(dt > 0) || (src !== 'gps' && src !== 'wifi')) return;
     if (this.now() - g.t > (src === 'gps' ? 8 : this.leadLostAfter)) return;
-    if (src === 'wifi' && (this._wifiStill || this.state.stopped)) { this._snapLag = 0; return; }   // стоїмо — точку не штовхаємо
+    if (src === 'wifi' && (this.state.stopped || (this._idle && this._sensorsLive()) || (this._wifiStill && this._startV(this.now()) === null))) { this._snapLag = 0; return; }   // стоїмо — точку не штовхаємо
     let ds = this.state.speed * (dt + (this._snapLag || 0));
     this._snapLag = 0;
     if (!(ds > 0)) return;
-    // Між рідкими Wi-Fi-фіксами їдемо далі за перехрестя — найпрямішим продовженням.
+    // Між рідкими Wi-Fi-фіксами їдемо далі за перехрестя: якщо гіроскоп бачив поворот — на вулицю з таким
+    // поворотом, інакше — за маршрутом, інакше — найпрямішим продовженням.
     let guard = 0;
+    const yaw = src === 'wifi' ? this._yawChange(6) : null, turned = yaw !== null && Math.abs(yaw) > 0.6;
     while (g.s + ds > g.len && guard++ < 8) {
       ds -= g.len - g.s;
       const outs = this.g.outEdges(this.g.b[g.e]);
+      const rNext = src === 'wifi' ? this._routeNext(g.e) : -1;
       let nb = -1, bd = 1e9;
       for (let k = 0; k < outs.length; k++) {
         const e2 = outs[k]; if (e2 === this.g.rev[g.e]) continue;
         let d = this.g.hdg[e2] - this.g.hdg[g.e];
         while (d > Math.PI) d -= 2 * Math.PI;
         while (d <= -Math.PI) d += 2 * Math.PI;
-        if (Math.abs(d) < bd) { bd = Math.abs(d); nb = e2; }
+        const sc = turned ? Math.abs(d - yaw) : e2 === rNext ? -1 : Math.abs(d);
+        if (sc < bd) { bd = sc; nb = e2; }
       }
-      if (nb < 0 || bd > 0.8) { ds = 0; g.s = g.len; break; }   // різкий поворот — чекаємо наступного фіксу
+      if (nb < 0 || bd > 0.8) { ds = 0; g.s = g.len; break; }   // різкий поворот без підказки — чекаємо наступного фіксу
       g.e = nb; g.s = 0; g.len = this.g.len[nb];
     }
     g.s = Math.min(g.len, g.s + ds);
     g.xy = this.g.pointOnEdge(g.e, g.s);
+    this._noteSnapHdg(this.now());
     this.state.xy = g.xy;
     this.state.latlon = this.proj.toLL(g.xy[0], g.xy[1]);
     this.state.edge = this.g.edge(g.e);
