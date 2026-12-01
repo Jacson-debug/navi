@@ -104,6 +104,7 @@ export class NavEngine {
     this._wasStopped = stopNow;
     this._imuV = r.speed || 0;     // інтегратор щойно обнулився на зупинці — на перших секундах розгону він точний
     // Курс гіроскопа за останні секунди — щоб між рідкими Wi-Fi-фіксами вибрати вулицю на перехресті.
+    this._checkPendTurn(now, r.handled);
     if (!r.handled) {
       const ring = this._yawRing || (this._yawRing = []);
       ring.push([now, this.gyroHeading]);
@@ -211,7 +212,7 @@ export class NavEngine {
       for (let k = 0; k < outs.length; k++) {
         const e2 = outs[k]; if (e2 === g.rev[id]) continue;
         const err = Math.abs(norm(g.hdg[e2] - g.hdg[id]) - cw); if (err > 0.6) continue;
-        const sc = err * 60 + dN;
+        const sc = err * 60 + dN - (this._onRoute(e2) ? 25 : 0);
         if (!best || sc < best.sc) best = { sc, e2 };
       }
     }
@@ -219,7 +220,32 @@ export class NavEngine {
     const v = Math.max(2, this.state.speed || this.vMeas || 5);
     const s0 = Math.min(g.len[best.e2], v * 3);
     G.e = best.e2; G.s = s0; G.len = g.len[best.e2]; G.xy = g.pointOnEdge(best.e2, s0); G.hdg = null;
-    this.state.turnSnaps = (this.state.turnSnaps || 0) + 1;
+    this.state.turnSnaps = (this.state.turnSnaps || 0) + 1; this.state.turnSnapT = Date.now();
+    this._noteSnapHdg(now);
+    this._updateEstimate();
+  }
+  _onRoute(e) {
+    const R = this.route; if (!R) return false;
+    if (!R.idx) { R.idx = new Map(); R.edges.forEach((x, i) => { if (!R.idx.has(x)) R.idx.set(x, i); }); }
+    return R.idx.has(e);
+  }
+  // Перевірка «повороту наперед» (див. _advanceSnap): гіроскоп за 7 с так і не побачив повороту — точку
+  // переносимо на пряме продовження; застосунок одразу перебудує маршрут.
+  _checkPendTurn(now, handled) {
+    const P = this._pendTurn; if (!P) return;
+    if (this.state.source !== 'wifi' || handled) { if (handled || now - P.t > 15) this._pendTurn = null; return; }
+    const yaw = -(this.gyroHeading - P.yaw0);
+    if (Math.sign(yaw) === Math.sign(P.cw) && Math.abs(yaw) > 0.6) { this._pendTurn = null; return; }   // повернули
+    if (now - P.t < 7) return;
+    this._pendTurn = null;
+    const G = this.gpsSnap;
+    if (Math.abs(yaw) > 0.3 || (this.state.speed || 0) < 2 || !G || G.e < 0 || this.state.stopped || this._idle) return;
+    const g = this.g;
+    const run = G.e === P.turnE ? G.s : (g.a[G.e] === g.b[P.turnE] ? g.len[P.turnE] + G.s : null);
+    if (run == null) return;
+    const s0 = Math.min(g.len[P.straight], run);
+    G.e = P.straight; G.s = s0; G.len = g.len[P.straight]; G.xy = g.pointOnEdge(P.straight, s0); G.hdg = null;
+    this.state.unturns = (this.state.unturns || 0) + 1; this.state.turnSnapT = Date.now();
     this._noteSnapHdg(now);
     this._updateEstimate();
   }
@@ -563,10 +589,13 @@ export class NavEngine {
       const hh = this.g.hdg[this.gpsSnap.e];
       const ahead = (p) => (p[0] - this.gpsSnap.xy[0]) * Math.sin(hh) + (p[1] - this.gpsSnap.xy[1]) * Math.cos(hh);
       // другий далекий фікс поспіль: або там само, де перший, або обидва далеко попереду (їдемо)
-      const far2 = dd >= lim && this._holdFar && fix.t - this._holdFar.t < 25
-        && (dist(this._holdFar.xy, xy) < Math.max(60, 0.8 * acc) || (ahead(xy) > 0.6 * lim && ahead(this._holdFar.xy) > 0.6 * lim));
+      // Відпускаємо: другий далекий фікс там само, де перший; або два фікси поспіль помітно попереду —
+      // це не стоянка, а повільна їзда (інакше точка «підвисала» б у заторі).
+      const aThr = Math.max(40, 0.4 * acc), isAhead = ahead(xy) > aThr;
+      const far2 = this._holdFar && fix.t - this._holdFar.t < 25
+        && ((dd >= lim && dist(this._holdFar.xy, xy) < Math.max(60, 0.8 * acc)) || (isAhead && ahead(this._holdFar.xy) > aThr));
       if (!far2) {
-        this._holdFar = dd >= lim ? { t: fix.t, xy } : null;
+        this._holdFar = dd >= lim || isAhead ? { t: fix.t, xy } : null;
         // Уточнюємо лише вздовж своєї вулиці й потроху (фікси усереднюються), убік — ніколи.
         if (dd < lim) {
           const G = this.gpsSnap, e = G.e, h = this.g.hdg[e];
@@ -676,6 +705,7 @@ export class NavEngine {
         if (dirH !== null) { ang = c.edge.hdg - dirH; while (ang > Math.PI) ang -= 2 * Math.PI; while (ang <= -Math.PI) ang += 2 * Math.PI; ang = Math.abs(ang); cost += ang * 40; }
         if (ang < Math.PI / 2 && (c.edge.id === G0 || g.a[c.edge.id] === g.b[G0] || c.edge.id === m.edge.id)) cost -= 15;
         const id = c.edge.id;
+        if (this._onRoute(id)) cost -= 12;      // на частих перехрестях їдемо, найімовірніше, за маршрутом
         const connected = id === G0 || id === g.rev[G0] || g.a[id] === g.b[G0] || g.b[id] === g.a[G0] || g.a[id] === g.a[G0] || g.b[id] === g.b[G0];
         let d = c.edge.hdg - curH; while (d > Math.PI) d -= 2 * Math.PI; while (d <= -Math.PI) d += 2 * Math.PI;
         const axis = Math.min(Math.abs(d), Math.PI - Math.abs(d));          // кут між осями вулиць
@@ -921,6 +951,20 @@ export class NavEngine {
         if (sc < bd) { bd = sc; nb = e2; }
       }
       if (nb < 0 || bd > 0.8) { ds = 0; g.s = g.len; break; }   // різкий поворот без підказки — чекаємо наступного фіксу
+      // Повернули за маршрутом «наперед», а гіроскоп повороту ще не бачив: запам'ятовуємо пряме
+      // продовження — якщо за кілька секунд повороту так і не буде, водій поїхав прямо.
+      if (src === 'wifi' && !turned && nb === rNext && this._sensorsLive()) {
+        let dn = this.g.hdg[nb] - this.g.hdg[g.e]; while (dn > Math.PI) dn -= 2 * Math.PI; while (dn <= -Math.PI) dn += 2 * Math.PI;
+        if (Math.abs(dn) > 0.8) {
+          let stE = -1, sb = 0.5;
+          for (let k = 0; k < outs.length; k++) {
+            const e2 = outs[k]; if (e2 === this.g.rev[g.e] || e2 === nb) continue;
+            let d2 = this.g.hdg[e2] - this.g.hdg[g.e]; while (d2 > Math.PI) d2 -= 2 * Math.PI; while (d2 <= -Math.PI) d2 += 2 * Math.PI;
+            if (Math.abs(d2) < sb) { sb = Math.abs(d2); stE = e2; }
+          }
+          this._pendTurn = stE >= 0 ? { t: this.now(), cw: dn, turnE: nb, straight: stE, yaw0: this.gyroHeading } : null;
+        }
+      }
       g.e = nb; g.s = 0; g.len = this.g.len[nb];
     }
     g.s = Math.min(g.len, g.s + ds);

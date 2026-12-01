@@ -758,30 +758,58 @@ function updateTurn() {
   if (!S.routeInfo || !st?.edge) { el.classList.remove('show'); return; }
 
   const edges = S.routeInfo.edges;
-  let idx = edges.indexOf(st.edge.id);
+  const R = S.routeInfo;
+  if (!R.idx) { R.idx = new Map(); edges.forEach((e, i) => { if (!R.idx.has(e)) R.idx.set(e, i); }); }
+  let idx = R.idx.has(st.edge.id) ? R.idx.get(st.edge.id) : -1;
   let d;           // відстань до наступного маневру
   let from;        // з якого ребра маршруту рахувати повороти
+  const now = Date.now();
+  if (idx < 0 && R.idx.has(g.rev[st.edge.id])) {
+    // та сама вулиця, лише прив'язка в зворотний бік (шум Wi-Fi) — це ще маршрут
+    idx = R.idx.get(g.rev[st.edge.id]); d = st.s ?? 0;
+  }
+  if (idx < 0 && st.xy) {
+    // Позиція без GPS «гуляє» на десятки метрів і на перехрестях чіпляється за сусідні вулиці.
+    // Якщо ми поруч із маршрутом — ведемо далі, а не перебудовуємо (раніше саме тут маршрут
+    // перебудовувався кожні 4 с, підказка зникала, і повороти пропускались).
+    const tol = st.source === 'gps' ? 40 : Math.min(200, st.source === 'wifi' ? Math.max(60, 0.8 * (st.leadAcc || 80)) : Math.max(90, st.spread || 0));
+    const i0 = Math.max(0, (S._routeI ?? 0) - 6), i1 = Math.min(edges.length, (S._routeI ?? 0) + 60);
+    let bi = -1, bd = tol, bs = 0;
+    for (let i = i0; i < i1; i++) {
+      const e = edges[i], [ax, ay] = g.nodeXY(g.a[e]), [bx, by] = g.nodeXY(g.b[e]);
+      const vx = bx - ax, vy = by - ay, L2 = vx * vx + vy * vy || 1;
+      const t = Math.max(0, Math.min(1, ((st.xy[0] - ax) * vx + (st.xy[1] - ay) * vy) / L2));
+      const dd = Math.hypot(st.xy[0] - ax - vx * t, st.xy[1] - ay - vy * t);
+      if (dd < bd) { bd = dd; bi = i; bs = t * Math.sqrt(L2); }
+    }
+    if (bi >= 0) { idx = bi; d = g.len[edges[bi]] - bs; }
+  }
   if (idx >= 0) {
-    d = st.edge.len - (st.s ?? 0);
-    from = idx;
+    if (d === undefined) d = st.edge.len - (st.s ?? 0);
+    from = idx; S._routeI = idx; S._offT = 0;
   } else if (edges.length && g.a[edges[0]] === st.edge.b) {
     // Ще не на маршруті, але прямуємо в його початок — підказка вже потрібна
     d = st.edge.len - (st.s ?? 0);
     from = -1;
   } else {
-    // З'їхали з маршруту — перебудовуємо від поточного місця
-    // Перебудова не частіше ніж раз на 4 с і з меншою стелею: це гарячий шлях під час руху
-    if (S.target && !S.routing && S.rebuildAt !== st.edge.id && Date.now() - (S.rebuildT || 0) > 4000) {
-      S.rebuildAt = st.edge.id; S.rebuildT = Date.now();
+    // З'їхали з маршруту. Без GPS — лише коли далеко від нього кілька секунд поспіль або гіроскоп
+    // бачив поворот не туди; з GPS — за 3 с. Перебудова не частіше ніж раз на 4 с.
+    if (!S._offT) S._offT = now;
+    const grace = st.source === 'gps' ? 3000 : 8000;
+    const turnedOff = st.turnSnapT && now - st.turnSnapT < 15000 && !R.idx.has(st.edge.id);
+    if ((now - S._offT > grace || turnedOff) && S.target && !S.routing && S.rebuildAt !== st.edge.id && now - (S.rebuildT || 0) > 4000) {
+      S.rebuildAt = st.edge.id; S.rebuildT = now;
       const to = S.routeInfo ? S.routeInfo.nodes[S.routeInfo.nodes.length - 1] : g.nearestNode([S.target.x, S.target.y]);
       S.routing = true;
       findRoute(st.edge.b, to, { maxExpand: 150000, timeoutMs: 5000 })
-        .then(r => { if (r) { S.routeInfo = r; S.routeSteps = instructions(g, r); S.lastSpoken = null; S._laneCache = null; S.engine?.setRoute(r.edges); toast('Перебудовую маршрут'); S.voice?.say('Маршрут перебудовано', 'reroute', 20, ['reroute']); } })
+        .then(r => { if (r) { S.routeInfo = r; S.routeSteps = instructions(g, r); S.lastSpoken = null; S._laneCache = null; S._routeI = 0; S._offT = 0; S.engine?.setRoute(r.edges); toast('Перебудовую маршрут'); S.voice?.say('Маршрут перебудовано', 'reroute', 20, ['reroute']); } })
         .catch(e => logErr('rebuild: ' + e.message))
         .finally(() => { S.routing = false; });
     }
-    el.classList.remove('show');
-    return;
+    if (now - S._offT > grace) { el.classList.remove('show'); return; }
+    // поки вирішуємо — показуємо підказку від останнього відомого місця на маршруті
+    from = S._routeI ?? 0; d = 0;
+    for (let i = from; i < edges.length && i <= from; i++) d = g.len[edges[i]] * 0.5;
   }
 
   let text = 'Прибуття', spoken = 'Прибуття', arrow = '🏁', turnKey = 'end', man = 'dest', mi = -1, prevE = st.edge;
@@ -819,7 +847,7 @@ function updateTurn() {
   }
 
   $('turnDist').textContent = `${arrow} ${d < 1000 ? Math.round(d / 10) * 10 + ' м' : (d / 1000).toFixed(1) + ' км'}`;
-  $('turnText').textContent = text;
+  $('turnText').textContent = text + (man2 ? '  ·  далі ' + MANEUVER_ARROW[man2] : '');
   const ln = $('turnLanes');
   if (lanes && d < 1200) { const h = lanesHtml(lanes); if (ln._h !== h) { ln.innerHTML = h; ln._h = h; } ln.classList.add('show'); }
   else ln.classList.remove('show');
@@ -828,7 +856,9 @@ function updateTurn() {
 
   // голос: на швидкій дорозі ~за кілометр, далі ~500 м, ~200 м і перед самим поворотом — по разу
   const fast = (prevE?.level ?? 2) >= 4;
-  const stage = d <= 70 ? 3 : d <= 250 ? 2 : d <= 600 ? 1 : (fast && d <= 1600) ? 0 : -1;
+  // без GPS позиція відстає й гуляє — кажемо раніше на величину невизначеності
+  const unc = st.source === 'gps' ? 0 : Math.min(150, (st.source === 'wifi' ? 0.5 * (st.leadAcc || 60) : 0.5 * Math.min(300, st.spread || 80)) + (st.speed || 0) * 2);
+  const stage = d <= 70 + unc ? 3 : d <= 250 + unc ? 2 : d <= 600 + unc ? 1 : (fast && d <= 1600 + unc) ? 0 : -1;
   if (!S.lastSpoken || S.lastSpoken.key !== turnKey) S.lastSpoken = { key: turnKey, stage: -1 };
   if (stage >= 0 && stage > S.lastSpoken.stage) {
     S.lastSpoken.stage = stage;
