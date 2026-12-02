@@ -996,6 +996,17 @@ try {
   localStorage.setItem('navi.alarmLogSeen', '0.8.26');
 } catch { }
 addEventListener('pagehide', () => { try { localStorage.setItem(FIXLOG_KEY, JSON.stringify(S.fixLog)); } catch { } });
+// Події в журналі (без координат): застосунок сховано/показано, екран тримається/відпустили.
+// У журналі 02.12 було 2.5 хв зовсім без записів — з цими рядками буде видно, чому.
+function logEvent(kind, state) {
+  if (!S.fixLog) return;
+  S.fixLog.push([Date.now(), '', '', '', '', '', kind, S.engine?.state?.source || '', state]);
+}
+document.addEventListener('visibilitychange', () => {
+  logEvent('vis', document.visibilityState);
+  if (document.visibilityState === 'hidden') { try { localStorage.setItem(FIXLOG_KEY, JSON.stringify(S.fixLog)); } catch { } }
+});
+logEvent('start', document.getElementById('ver')?.textContent || '');
 
 function geoErr(err) {
   S.lastGeoErr = geoErrText(err); S.lastGeoErrAt = Date.now();
@@ -1123,15 +1134,17 @@ const Awake = {
       try {
         this.lock = await navigator.wakeLock.request('screen');
         this.lock.addEventListener('release', () => {
+          logEvent('awake', 'lost');
           this.lock = null; this.mode = this.video && !this.video.paused ? 'video' : 'off'; this.lost = (this.lost || 0) + 1;
           if (S.sensorsOn && document.visibilityState === 'visible') this._ensure();
           this._chip();
         });
+        if (this.mode !== 'lock') logEvent('awake', 'lock');
         this.mode = 'lock'; this.err = '';
         this._videoOff();
         this._chip();
         return;
-      } catch (e) { this.lock = null; this.err = e.name || 'помилка'; }
+      } catch (e) { this.lock = null; if (this.err !== (e.name || 'помилка')) logEvent('awake', 'fail ' + (e.name || '')); this.err = e.name || 'помилка'; }
     }
     this._videoOn();
     this._chip();
