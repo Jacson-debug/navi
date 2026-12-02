@@ -865,9 +865,12 @@ $('altX').addEventListener('click', hideAlts);
 // ---------- пробки онлайн (TomTom) ----------
 // Без ключа чи без мережі нічого не робимо — працює пам'ять поїздок. Запити: при побудові (до 3 варіантів)
 // і раз на 5 хв під час ведення — для одного маршруту це кілька десятків запитів на день.
+// ВИМКНЕНО: TomTom з травня 2022 не віддає живих пробок по Україні (безпекове рішення) — відповідь була б
+// «вільно» без жодних даних і вводила б в оману. Увімкнути, якщо TomTom поверне пробки для України.
+const TT_ENABLED = false;
 async function ttCheck(cands, initial = false) {
   const key = ttKey.get();
-  if (!key || SAFE || !S.engine) return;
+  if (!TT_ENABLED || !key || SAFE || !S.engine) return;
   if (navigator.onLine === false) { S.ttState = 'немає мережі — час за пам\'яттю поїздок'; return; }
   const g = S.graph, proj = S.engine.proj;
   S.ttAskT = Date.now(); S.ttState = 'запит…'; updateTtInfo();
