@@ -8,6 +8,7 @@ import { TrafficMemory, trafficColor, VMAX } from './traffic.js';
 import { Buildings, normStreet, shortStreet } from './buildings.js';
 import { Voice, turnPhrase, audioSessionInfo, VOICE_MODES, distKey, minutesKey, maneuverOf, MANEUVER_TEXT, MANEUVER_ARROW, laneKey, LANE_TEXT } from './voice.js';
 import { Lanes, activeLanes, lanesHtml } from './lanes.js';
+import { routeTimes, remaining, fmtDur, fmtClock, fmtKm, overlap, labelPoint, ttKey, tomtomRoute, jamColor } from './eta.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -198,7 +199,19 @@ async function findRoute(from, to, { maxExpand = 300000, timeoutMs = 9000 } = {}
   const g = S.graph;
   if (window.NAVI_RLVL < 1 && S.wasmReady) {
     const w = S.wasm || await Promise.race([S.wasmReady, new Promise(r => setTimeout(() => r(null), 4000))]);
-    if (w) {
+    if (w) return wasmLock(() => findRouteWasm(w, g, from, to, maxExpand, timeoutMs));
+  }
+  S.engineUsed = 'JS (запасний)';
+  return routeAsync(g, from, to, speedByIdFrom(g, S.traffic, TrafficMemory.slot()), VMAX, { maxExpand, timeoutMs, cold: COLD });
+}
+// WebAssembly-пошук не можна запускати двічі одночасно (спільні масиви) — черга.
+function wasmLock(fn) {
+  const prev = S._wl || Promise.resolve();
+  let rel; S._wl = new Promise(r => { rel = r; });
+  return prev.catch(() => { }).then(fn).finally(rel);
+}
+async function findRouteWasm(w, g, from, to, maxExpand, timeoutMs) {
+    {
       S.engineUsed = 'WebAssembly';
       const ov = trafficOverrides(g, S.traffic, TrafficMemory.slot());
       // WebAssembly швидкий (300 тис. вузлів ≈ 80 мс): даємо йому всю область — інакше далекі
@@ -215,9 +228,6 @@ async function findRoute(from, to, { maxExpand = 300000, timeoutMs = 9000 } = {}
       S.engineUsed = 'JS (арбітр)';
       return routeAsync(g, from, to, speedByIdFrom(g, null, 0), VMAX, { maxExpand, timeoutMs, cold: true });
     }
-  }
-  S.engineUsed = 'JS (запасний)';
-  return routeAsync(g, from, to, speedByIdFrom(g, S.traffic, TrafficMemory.slot()), VMAX, { maxExpand, timeoutMs, cold: COLD });
 }
 
 async function loadBuildings(attempt = 1) {
@@ -433,11 +443,46 @@ function draw() {
       ctx.save(); ctx.translate(m[0], m[1]); ctx.rotate(ang); ctx.fillText(e.name, 0, -lw / 2 - 3 * DPR); ctx.restore();
     }
   }
+  // інші варіанти — тьмяніше під основним
+  if (S.alts && S.routeInfo) {
+    S.alts.forEach((r, i) => {
+      if (r === S.routeInfo) return;
+      ctx.strokeStyle = ALT_COL[i] || '#8aa0bb'; ctx.lineWidth = lw; ctx.globalAlpha = .55; ctx.beginPath();
+      for (const eid of r.edges) drawEdge(eid);
+      ctx.stroke(); ctx.globalAlpha = 1;
+    });
+  }
   // маршрут
   if (S.routeInfo) {
-    ctx.strokeStyle = '#4da3ff'; ctx.lineWidth = lw + 1 * DPR; ctx.globalAlpha = .9; ctx.beginPath();
-    for (const eid of S.routeInfo.edges) drawEdge(eid);
+    const R = S.routeInfo;
+    ctx.strokeStyle = S.alts ? (ALT_COL[S.alts.indexOf(R)] || '#4da3ff') : '#4da3ff'; ctx.lineWidth = lw + 1 * DPR; ctx.globalAlpha = .9; ctx.beginPath();
+    for (const eid of R.edges) drawEdge(eid);
     ctx.stroke(); ctx.globalAlpha = 1;
+    // затори з TomTom поверх маршруту
+    if (R.tt?.jams?.length && Date.now() - R.tt.at < 20 * 60000) {
+      ctx.lineWidth = lw; ctx.lineCap = 'round';
+      for (const j of R.tt.jams) {
+        ctx.strokeStyle = jamColor(j); ctx.beginPath();
+        for (let i = Math.max(j.i0, S._routeI || 0); i <= j.i1 && i < R.edges.length; i++) drawEdge(R.edges[i]);
+        ctx.stroke();
+      }
+    }
+  }
+  // підписи часу на варіантах
+  if (S.alts && S.routeInfo) {
+    const main = S.routeInfo._set || (S.routeInfo._set = new Set(S.routeInfo.edges));
+    const best = Math.min(...S.alts.map(routeSec));
+    ctx.font = `600 ${12 * DPR}px -apple-system,system-ui,sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    S.alts.forEach((r, i) => {
+      if (r === S.routeInfo) return;
+      const lp = r._lp || (r._lp = labelPoint(g, r, main)); if (!lp) return;
+      const p = worldToScreen(lp[0], lp[1]);
+      const dt = routeSec(r) - best, s = dt < 60 ? fmtDur(routeSec(r)) : '+' + fmtDur(dt);
+      const tw = ctx.measureText(s).width + 12 * DPR, th = 20 * DPR;
+      ctx.fillStyle = ALT_COL[i] || '#8aa0bb'; ctx.beginPath(); ctx.roundRect?.(p[0] - tw / 2, p[1] - th / 2, tw, th, 8 * DPR); ctx.fill();
+      ctx.fillStyle = '#06111f'; ctx.fillText(s, p[0], p[1]);
+    });
+    ctx.textBaseline = 'alphabetic';
   }
   // АЗС: здалеку вони заливають карту, тому показуємо лише при достатньому наближенні
   // (а також завжди — позначені вами та поточну ціль).
@@ -677,6 +722,7 @@ async function routeTo(f) {
   // відрізаному шматку. Сам пошук — шматками по 12 мс: головний потік вільний, і iOS
   // не має за що вбивати сторінку, навіть якщо пошук триватиме кілька секунд.
   S.routing = true;
+  if (S.alts) hideAlts();
   stage('route:search');
   if (S.voice?.mode === 'voice') S.voice._loadPart(1);   // «час у дорозі» — щоб фраза встигла до першої підказки
   try { document.activeElement?.blur?.(); } catch { }
@@ -714,17 +760,165 @@ async function routeTo(f) {
     return;
   }
   stage('route:instructions');
-  S.routeInfo = r; S.target = f; S.routeSteps = instructions(g, r); S.lastSpoken = null; S.engine?.setRoute(r.edges);
+  S.target = f; S.alts = null; S.altPicked = false; setActiveRoute(r);
   S.follow = true;
-  const km = (r.length / 1000).toFixed(1), min = Math.max(1, Math.round(r.time / 60));
-  toast(`${f.name || 'Маршрут'} · ${km} км · ~${min} хв`);
+  const km = (r.length / 1000).toFixed(1), min = Math.max(1, Math.round(r.eta / 60));
+  toast(`${f.name || 'Маршрут'} · ${km} км · ~${fmtDur(r.eta)}`);
   stage('route:voice');
   if (!SAFE) S.voice?.say(`Маршрут побудовано, ${km.replace('.', ' і ')} кілометра, приблизно ${min} хвилин`, 'route', 0, ['route', minutesKey(min)]);
   stage('route:draw');
   draw(); updateTurn();
   stage('route:done');
   setTimeout(markOk, 3000);
+  // Інші варіанти й пробки онлайн — уже після того, як ведення почалося (нічого не чекаємо)
+  if (!SAFE) setTimeout(() => afterRoute(from, r.nodes[r.nodes.length - 1], r), 300);
 }
+
+// ---------- активний маршрут, час прибуття, варіанти ----------
+function etaSpeed() { return speedByIdFrom(S.graph, S.traffic, TrafficMemory.slot()); }
+function prepRoute(r, spd = etaSpeed()) {
+  if (r.cum) return r;
+  r.cum = routeTimes(S.graph, r.edges, spd, spd.ov);
+  r.eta = r.cum[r.edges.length];
+  return r;
+}
+function etaK(R) {
+  const now = Date.now();
+  if (R.tt?.k && now - R.tt.at < 20 * 60000) return Math.max(0.6, Math.min(4, R.tt.k));
+  // без мережі: як ми насправді їдемо відносно прогнозу — лише після 5 хв і обережно
+  const el = (now - S.routeT0) / 1000, pred = R.cum[S._routeI || 0];
+  if (el < 300 || pred < 60) return 1;
+  const k = Math.max(0.8, Math.min(2, el / pred)), w = Math.min(0.6, el / 1500);
+  return 1 + w * (k - 1);
+}
+function setActiveRoute(r) {
+  const g = S.graph;
+  prepRoute(r);
+  S.routeInfo = r; S.routeSteps = instructions(g, r); S.lastSpoken = null; S._laneCache = null;
+  S._routeI = 0; S._offT = 0; S.routeT0 = Date.now(); S._etaK = 1;
+  S.engine?.setRoute(r.edges);
+}
+
+async function afterRoute(from, to, best) {
+  const gen = S.routeInfo;
+  try { await buildAlternatives(from, to, best); } catch (e) { logErr('alts: ' + e.message); }
+  if (S.routeInfo !== gen && !S.alts?.includes(S.routeInfo)) return;   // за цей час маршрут змінився
+  ttCheck(S.alts || [S.routeInfo], true);
+}
+
+// Варіанти: штрафуємо вулиці вже знайдених маршрутів і шукаємо знову; беремо лише справді інші
+// (спільного не більше 70%) і не набагато довші (до +50% часу і ще 3 хв).
+async function buildAlternatives(from, to, best) {
+  const w = S.wasm;
+  if (!w || window.NAVI_RLVL >= 1) return;
+  const g = S.graph, spd = etaSpeed(), base = spd.ov;
+  const out = [best], used = new Set(best.edges);
+  for (let k = 0; k < 4 && out.length < 3; k++) {
+    const pen = k < 2 ? 0.55 : 0.35;
+    const ov = new Map(base || []);
+    for (const e of used) { ov.set(e, spd(e) * pen); const rv = g.rev[e]; if (rv >= 0) ov.set(rv, spd(rv) * pen); }
+    const r = await wasmLock(() => w.route(from, to, { vmax: VMAX, maxExpand: 1200000, ov, timeoutMs: 3000 }));
+    if (!r || !r.edges.length) break;
+    prepRoute(r, spd);
+    for (const e of r.edges) used.add(e);
+    let ovl = 0; for (const o of out) ovl = Math.max(ovl, overlap(g, r, o._set || (o._set = new Set(o.edges))));
+    if (ovl > 0.7 || r.eta > best.eta * 1.5 + 180) continue;
+    out.push(r);
+  }
+  if (out.length < 2 || S.routeInfo !== best) return;
+  out.sort((a, b) => a.eta - b.eta);
+  S.alts = out;
+  showAlts();
+}
+
+const ALT_COL = ['#4da3ff', '#a78bfa', '#2dd4bf'];
+function routeSec(r) { return r.tt?.match ? r.tt.sec + (r.cum[r.tt.from] || 0) : r.eta; }
+function showAlts() {
+  const box = $('altCard');
+  if (!S.alts || S.alts.length < 2) { box.classList.remove('show'); document.body.classList.remove('hasalt'); return; }
+  const best = Math.min(...S.alts.map(routeSec));
+  $('altList').innerHTML = S.alts.map((r, i) => {
+    const sec = routeSec(r), dt = sec - best;
+    const tag = dt < 60 ? 'найшвидший' : '+' + fmtDur(dt);
+    const jam = r.tt?.match ? (r.tt.delay >= 60 ? ` · 🚦+${fmtDur(r.tt.delay)}` : ' · 🚦вільно') : '';
+    return `<button class="alt${r === S.routeInfo ? ' on' : ''}" data-i="${i}" style="--c:${ALT_COL[i]}"><span class="l1"><b>${fmtDur(sec)}</b> ${fmtKm(r.length)}</span><small>${tag}${jam}</small></button>`;
+  }).join('');
+  box.classList.add('show'); document.body.classList.add('hasalt');
+  clearTimeout(S._altT); S._altT = setTimeout(hideAlts, 30000);
+  draw();
+}
+function hideAlts() {
+  clearTimeout(S._altT);
+  $('altCard').classList.remove('show'); document.body.classList.remove('hasalt');
+  S.altsShown = false; S.alts = null; draw();
+}
+$('altList').addEventListener('click', (ev) => {
+  const b = ev.target.closest('button.alt'); if (!b || !S.alts) return;
+  const r = S.alts[+b.dataset.i]; if (!r) return;
+  S.altPicked = true;
+  if (r !== S.routeInfo) { setActiveRoute(r); toast(`Їдемо цим варіантом: ${fmtDur(routeSec(r))}`); updateTurn(); }
+  showAlts();
+  clearTimeout(S._altT); S._altT = setTimeout(hideAlts, 6000);
+});
+$('altX').addEventListener('click', hideAlts);
+
+// ---------- пробки онлайн (TomTom) ----------
+// Без ключа чи без мережі нічого не робимо — працює пам'ять поїздок. Запити: при побудові (до 3 варіантів)
+// і раз на 5 хв під час ведення — для одного маршруту це кілька десятків запитів на день.
+async function ttCheck(cands, initial = false) {
+  const key = ttKey.get();
+  if (!key || SAFE || !S.engine) return;
+  if (navigator.onLine === false) { S.ttState = 'немає мережі — час за пам\'яттю поїздок'; return; }
+  const g = S.graph, proj = S.engine.proj;
+  S.ttAskT = Date.now(); S.ttState = 'запит…'; updateTtInfo();
+  const res = await Promise.allSettled(cands.map(r => tomtomRoute(g, proj, r.edges, { key, from: r === S.routeInfo && !initial ? (S._routeI || 0) : 0 })));
+  let ok = 0, err = null;
+  res.forEach((x, i) => {
+    const r = cands[i];
+    if (x.status === 'fulfilled') { r.tt = x.value; ok++; r.tt.k = r.tt.match ? r.tt.sec / Math.max(30, r.eta - (r.cum[r.tt.from] || 0)) : null; }
+    else err = x.reason;
+  });
+  if (!ok) {
+    S.ttState = 'не вдалося: ' + (err?.message || 'невідомо');
+    if (err?.code !== 'net' && S._ttErr !== err?.code) toast('Пробки онлайн: ' + err?.message, 5000);
+    S._ttErr = err?.code; updateTtInfo(); return;
+  }
+  S._ttErr = null;
+  const cur = S.routeInfo;
+  // Найшвидший з пробками — інший варіант? Перемикаємо самі лише на самому початку й якщо ви не обирали.
+  if (initial && S.alts && cur) {
+    const best = S.alts.reduce((a, b) => routeSec(b) < routeSec(a) ? b : a);
+    if (best !== cur && routeSec(cur) - routeSec(best) >= 120 && !S.altPicked && Date.now() - S.routeT0 < 90000) {
+      setActiveRoute(best);
+      toast(`Через пробки обрав інший варіант: швидше на ${fmtDur(routeSec(cur) - routeSec(best))}`, 6000);
+      updateTurn();
+    }
+    S.alts.sort((a, b) => routeSec(a) - routeSec(b));
+    showAlts();
+  } else if (initial && cur?.tt?.match && cur.tt.delay >= 120) toast(`Пробки на маршруті: +${fmtDur(cur.tt.delay)}`, 5000);
+  const tt = S.routeInfo?.tt;
+  S.ttState = `${fmtClock(Date.now())}: ` + (!tt ? 'немає відповіді для цього маршруту' : tt.match ? (tt.delay >= 60 ? `затримка ${fmtDur(tt.delay)}` : 'без заторів') : 'TomTom веде інакше, час приблизний');
+  updateTtInfo();
+  draw();
+}
+setInterval(() => {
+  const R = S.routeInfo;
+  if (!R || S.routing || !ttKey.get()) return;
+  if (Date.now() - Math.max(S.ttAskT || 0, R.tt?.at || 0) > 5 * 60000) ttCheck([R]);
+}, 30000);
+addEventListener('online', () => { const R = S.routeInfo; if (R && !R.tt && Date.now() - (S.ttAskT || 0) > 60000) ttCheck([R]); });
+
+function updateTtInfo() {
+  const el = $('ttInfo'); if (!el) return;
+  el.textContent = ttKey.get() ? 'увімкнено · ' + (S.ttState || 'перевірка при побудові маршруту') : 'вимкнено — без інтернету час рахується за вашими поїздками';
+}
+$('btnTtKey').addEventListener('click', () => {
+  const v = prompt('Ключ TomTom API (developer.tomtom.com → Dashboard → API keys).\nПорожньо — вимкнути пробки онлайн.', ttKey.get());
+  if (v === null) return;
+  ttKey.set(v.trim()); S.ttState = ''; S._ttErr = null; updateTtInfo();
+  if (v.trim() && S.routeInfo) ttCheck([S.routeInfo]);
+});
+updateTtInfo();
 
 // На вузлі є вибір, куди їхати (не враховуючи розвороту назад)?
 function isChoice(g, prev, e) {
@@ -784,9 +978,10 @@ function updateTurn() {
     }
     if (bi >= 0) { idx = bi; d = g.len[edges[bi]] - bs; }
   }
+  let onR = false;
   if (idx >= 0) {
     if (d === undefined) d = st.edge.len - (st.s ?? 0);
-    from = idx; S._routeI = idx; S._offT = 0;
+    from = idx; S._routeI = idx; S._offT = 0; onR = true;
   } else if (edges.length && g.a[edges[0]] === st.edge.b) {
     // Ще не на маршруті, але прямуємо в його початок — підказка вже потрібна
     d = st.edge.len - (st.s ?? 0);
@@ -802,7 +997,7 @@ function updateTurn() {
       const to = S.routeInfo ? S.routeInfo.nodes[S.routeInfo.nodes.length - 1] : g.nearestNode([S.target.x, S.target.y]);
       S.routing = true;
       findRoute(st.edge.b, to, { maxExpand: 150000, timeoutMs: 5000 })
-        .then(r => { if (r) { S.routeInfo = r; S.routeSteps = instructions(g, r); S.lastSpoken = null; S._laneCache = null; S._routeI = 0; S._offT = 0; S.engine?.setRoute(r.edges); toast('Перебудовую маршрут'); S.voice?.say('Маршрут перебудовано', 'reroute', 20, ['reroute']); } })
+        .then(r => { if (r) { if (S.alts) hideAlts(); setActiveRoute(r); toast('Перебудовую маршрут'); S.voice?.say('Маршрут перебудовано', 'reroute', 20, ['reroute']); if (Date.now() - (S.ttAskT || 0) > 60000) ttCheck([r]); } })
         .catch(e => logErr('rebuild: ' + e.message))
         .finally(() => { S.routing = false; });
     }
@@ -810,6 +1005,20 @@ function updateTurn() {
     // поки вирішуємо — показуємо підказку від останнього відомого місця на маршруті
     from = S._routeI ?? 0; d = 0;
     for (let i = from; i < edges.length && i <= from; i++) d = g.len[edges[i]] * 0.5;
+  }
+
+  // час прибуття: залишок за маршрутом × поправка (пробки онлайн або як ми реально їдемо)
+  if (R.cum) {
+    let rem = null;
+    if (onR) rem = remaining(g, R, from, g.len[edges[from]] - d);
+    else if (from === -1) rem = { sec: R.eta + d / 8, m: R.length + d };
+    if (rem) S._eta = { sec: rem.sec * etaK(R), m: rem.m };
+    const ee = $('turnEta');
+    if (S._eta) {
+      const tt = R.tt?.match && now - R.tt.at < 20 * 60000 ? R.tt : null;
+      const s = `🏁 ${fmtClock(now + S._eta.sec * 1000)} · ${fmtDur(S._eta.sec)} · ${fmtKm(S._eta.m)}` + (tt ? (tt.delay >= 120 ? ` · 🚦+${fmtDur(tt.delay)}` : ' · 🚦вільно') : '');
+      if (ee._s !== s) { ee.textContent = s; ee._s = s; }
+    }
   }
 
   let text = 'Прибуття', spoken = 'Прибуття', arrow = '🏁', turnKey = 'end', man = 'dest', mi = -1, prevE = st.edge;
@@ -873,7 +1082,7 @@ function updateTurn() {
   }
   if (d < 30 && turnKey === 'end') {
     toast('Ви на місці'); S.voice?.say('Ви прибули', 'arrive', 0, ['arrived']);
-    S.routeInfo = null; S.engine?.setRoute(null); S.target = null; S.pin = null; el.classList.remove('show');
+    S.routeInfo = null; S.engine?.setRoute(null); S.target = null; S.pin = null; el.classList.remove('show'); if (S.alts) hideAlts();
     if (ECO() && !S.bld && !S.bldLoading) setTimeout(() => loadBuildings(), 1500);
   }
 }
