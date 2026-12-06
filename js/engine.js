@@ -75,6 +75,17 @@ export class NavEngine {
         else this._snapTurn(-d);
       }
     }
+    // Плавний вигин: за 25 с курс змінився > 26°, а тепер знову рівно (лише по маршруту).
+    if (this.rl && !r.handled && this.rl.v > 12 && !globalThis.NAVI_NOSOFT) {
+      const h2 = this._yawHist2 || (this._yawHist2 = []);
+      h2.push([sample.t, this.gyroHeading]);
+      while (h2.length && sample.t - h2[0][0] > 25) h2.shift();
+      if (Math.abs(r.yawRate) < 0.03 && sample.t - (this._lastTurnT || -1e9) > 12 && sample.t - (this._lastBendT || -1e9) > 12 && h2.length > 50) {
+        // точка, де почався вигин: остання, після якої курс змінювався
+        const d = this.gyroHeading - h2[0][1];
+        if (Math.abs(d) > 0.45 && Math.abs(d) < 1.6) { this._lastBendT = sample.t; h2.length = 0; this._rlTurn(-d, true); }
+      }
+    }
     this.state.stopped = r.stationary;
     this.state.handled = !!r.handled;
     // Стоїмо з працюючим двигуном? Дивимось на тремтіння без постійної складової (зсув датчика його
@@ -114,11 +125,11 @@ export class NavEngine {
     const gpsFresh = src === 'gps' && now - this.lastGnssWall < 2.5;
     const vBase = this._driveSpeed(now, r.stationary);
     this.pendingDist += vBase * r.dt;
-    if (this.rl && src === 'dr') this._rlAdvance(vBase, r.dt);
+    if (this.rl && src !== 'gps') this._rlAdvance(vBase, r.dt, r);
     if (r.vTurn != null) { this._vTurnSum = (this._vTurnSum || 0) + r.vTurn; this._vTurnN = (this._vTurnN || 0) + 1; }
     if (!gpsFresh) {
       const k = src === 'dr' ? Math.max(0.6, Math.min(1.5, this.pf.kMean())) : 1;
-      this._showSpeed(vBase * k, r.dt);
+      this._showSpeed(this.rl && src !== 'gps' ? this.rl.v : vBase * k, r.dt);
     }
     if (this.lastStepT === null) { this.lastStepT = sample.t; this.lastStepHeading = this.gyroHeading; }
     if (sample.t - this.lastStepT >= this.stepInterval) {
@@ -390,6 +401,22 @@ export class NavEngine {
       if ((prev && Math.abs(prev[1]) > Math.abs(d)) || (next && Math.abs(next[1]) >= Math.abs(d))) continue;   // лише вершина
       this.route.man.push({ s: s0, cw: d });
     }
+    // Плавні вигини траси (на 30–90° за 150–300 м): за гіроскопом їх видно так само, як повороти,
+    // і кожен — точна позначка «де ми на маршруті». Раніше бачили лише різкі повороти на перехрестях.
+    const raw2 = [];
+    for (let s0 = 100; s0 < tot - 100; s0 += 20) {
+      let d = this._routeHdg(s0 + 80) - this._routeHdg(s0 - 80);
+      while (d > Math.PI) d -= 2 * Math.PI; while (d <= -Math.PI) d += 2 * Math.PI;
+      raw2.push([s0, d]);
+    }
+    for (let i = 0; i < raw2.length; i++) {
+      const [s0, d] = raw2[i]; if (Math.abs(d) < 0.45) continue;
+      const prev = raw2[i - 1], next = raw2[i + 1];
+      if ((prev && Math.abs(prev[1]) > Math.abs(d)) || (next && Math.abs(next[1]) >= Math.abs(d))) continue;
+      if (this.route.man.some(m => Math.abs(m.s - s0) < 120 && Math.sign(m.cw) === Math.sign(d))) continue;   // це той самий різкий поворот
+      this.route.man.push({ s: s0, cw: d, half: 80, soft: true });
+    }
+    this.route.man.sort((a, b) => a.s - b.s);
   }
   _routeIdx(s) {
     const c = this.route.cum; let lo = 0, hi = this.route.edges.length - 1;
@@ -417,7 +444,12 @@ export class NavEngine {
     if (!this.route || !xy) return false;
     const p = this._routeProject(xy);
     if (!p || p.d > (this._rlTry ? 60 : 80)) return false;
-    this.rl = { s: p.s, k: 1, syncS: p.s, misses: 0, sinceSync: 0 };
+    // Початкова швидкість: виміряна щойно (GPS/Wi-Fi) → темп за кілька хвилин фіксів → показана.
+    const now = this.now(), lb = this._lbSpeed(now);
+    let v = this.state.speed || 0, Pvv = 36;
+    if (this.vMeas > 0 && now - this.vMeasT < 20) { v = this.vMeas; Pvv = 4; }
+    else if (lb) { v = lb.v; Pvv = Math.max(4, lb.sv * lb.sv); }
+    this.rl = { s: p.s, v, Pss: Math.max(30, p.d) ** 2 + 400, Psv: 0, Pvv, k: 1, syncS: p.s, misses: 0, sinceSync: 0, offWifi: 0, vt: 0, vtN: 0, vtT: 0, confS: p.s - 30, holdM: null, holdT: 0 };
     return true;
   }
   _rlStop() {
@@ -427,31 +459,148 @@ export class NavEngine {
     this.rl = null;
   }
   // Поворот авто (з гіроскопа) завершився: cw > 0 — праворуч, < 0 — ліворуч (рад).
-  _rlTurn(cw) {
+  _rlTurn(cw, soft = false) {
     const rl = this.rl; if (!rl) return;
     let best = null;
     for (const m of this.route.man) {
       if (Math.sign(m.cw) !== Math.sign(cw)) continue;
       const ratio = Math.abs(cw) / Math.abs(m.cw); if (ratio < 0.4 || ratio > 2.5) continue;
-      const ds = m.s - rl.s; if (ds < -500 || ds > 700) continue;
-      if (!best || Math.abs(ds) < Math.abs(best.ds)) best = { m, ds };
+      const sg = Math.sqrt(rl.Pss || 0), ds = m.s - rl.s;
+      // вікно пошуку — за нашою невизначеністю: у місті з частим Wi-Fi ±150 м (інакше чужий поворот
+      // за 700 м «впізнавався» як наш і точка стрибала вперед), наосліп на трасі — ширше
+      if (Math.abs(ds) > Math.max(150, 3 * sg)) continue;
+      if (soft !== !!m.soft) continue;      // плавний вигин ≠ поворот на перехресті
+      const cost = Math.abs(ds) / Math.max(150, sg) + Math.abs(Math.log(ratio));
+      if (!best || cost < best.cost) best = { m, ds, cost };
     }
     if (!best) {
-      // поворот, якого на маршруті поруч немає: двічі поспіль — значить, з'їхали з маршруту
-      if (++rl.misses >= 3) this._rlStop();
+      // поворот, якого на маршруті поруч немає: тричі поспіль — значить, з'їхали з маршруту
+      // (плавний вигин, якого не знайшли, — не доказ: карта могла його згладити)
+      // Чіткий поворот (> 60°), якого на маршруті тут немає, — це вже з'їзд, чекати другого не треба.
+      if (!soft && (Math.abs(cw) > 1.05 || ++rl.misses >= 3)) {
+        this.state.rlOffTurn = (this.state.rlOffTurn || 0) + 1;
+        const pt = this._routePoint(rl.s), G = this.gpsSnap;
+        this._rlStop();
+        // з Wi-Fi: точку — на вулицю, куди насправді повернули (від перехрестя, де ми були за маршрутом)
+        if (G && this.state.source === 'wifi') {
+          G.e = pt.e; G.s = pt.off; G.len = this.g.len[pt.e]; G.xy = pt.xy; G.t = this.now(); G.hdg = null;
+          this._snapTurn(cw);
+        }
+      }
       return;
     }
     rl.misses = 0;
-    const target = best.m.s + 15;               // поворот уже позаду
-    const went = rl.s - rl.syncS, should = target - rl.syncS;
-    if (went > 150 && should > 50) rl.k = Math.max(0.6, Math.min(1.6, rl.k * Math.sqrt(Math.max(0.6, Math.min(1.6, should / went)))));
-    rl.s = target; rl.syncS = target; rl.sinceSync = 0;
+    if (!best.m.soft) { rl.confS = best.m.s; rl.holdM = null; }
+    // поворот/вигин уже позаду: кінець дуги — центр + пів довжини
+    this._rlMeasS(best.m.s + (best.m.half || 15), 40 * 40);
+    rl.syncS = rl.s; rl.sinceSync = 0;
     this.state.rlSyncs = (this.state.rlSyncs || 0) + 1;
   }
-  _rlAdvance(v, dt) {
+  // По маршруту ведемо фільтр Калмана з двох величин: де ми (s) і як швидко (v).
+  // Прогноз: s += v·dt; швидкість — випадкове блукання (розгони/гальмування ~0.5 м/с²).
+  // Виміри: зупинка (v = 0), швидкість з повороту v = a/ω, вигини маршруту за гіроскопом (s ±40 м),
+  // Wi-Fi і вежі (s ± похибка). Швидкість у підсумку випливає з того, як зсуваються виміри позиції,
+  // — так само, як навігатор у тунелі, тільки замість колеса — вежі, Wi-Fi, вигини й повороти.
+  _rlAdvance(vBase, dt, r) {
+    const rl = this.rl; if (!rl || !(dt > 0)) return;
+    // Акселерометр «вперед» тут не використовуємо: на справжній дорозі його зсув (нахили, вигини, кріплення)
+    // ~0.5–1 м/с² — за хвилину це «з'їдає» всю швидкість. Швидкість — випадкове блукання з вимірами нижче.
+    const q = 0.7, dt2 = dt * dt;
+    rl.s += rl.v * dt;
+    rl.Pss += 2 * dt * rl.Psv + dt2 * rl.Pvv + q * q * dt2 * dt / 3;
+    rl.Psv += dt * rl.Pvv + q * q * dt2 / 2;
+    rl.Pvv += q * q * dt;
+    rl.sinceSync += rl.v * dt;
+    const now = this.now();
+    if (r) {
+      if (r.stationary || (this._idle && this._sensorsLive(now))) this._rlMeasV(0, 0.4 * 0.4);
+      // v = a/ω приходить 50 разів/с і сильно корельоване — усереднюємо й подаємо раз на секунду
+      if (r.vTurn != null) { rl.vt += r.vTurn; rl.vtN++; }
+      if (now - rl.vtT >= 1) {
+        if (rl.vtN >= 15) { const vt = rl.vt / rl.vtN; this._rlMeasV(vt, Math.max(1.5, 0.25 * vt) ** 2); }
+        rl.vt = 0; rl.vtN = 0; rl.vtT = now;
+      }
+    } else if (vBase > 0.5 && rl.Pvv > 25) {
+      this._rlMeasV(vBase, 25);   // без датчиків: хоч якась опора для швидкості
+    }
+    if (rl.v < 0) { rl.v = 0; }
+    if (rl.v > 45) rl.v = 45;
+    rl.s = Math.max(0, Math.min(this.route.total, rl.s));
+    if (r && !r.handled) this._rlTurnGate(dt, r);
+    rl.P = rl.Pss;
+  }
+  // Поворот маршруту попереду не проскакуємо, поки гіроскоп його не побачив: точка чекає за 20 м після
+  // нього (так голос не каже «повертайте» вже після повороту, а точка не «повертає» раніше за авто).
+  // Якщо 8 с руху поворот так і не стався — авто поїхало прямо: відпускаємо маршрут (застосунок перебудує).
+  _rlTurnGate(dt, r) {
+    const rl = this.rl, man = this.route.man;
+    let m = null;
+    for (const x of man) { if (x.soft || Math.abs(x.cw) < 1.0) continue; if (x.s > rl.confS + 5) { m = x; break; } }
+    if (!m || rl.s <= m.s + 20 || globalThis.NAVI_NOGATE) return;
+    // гіроскоп за останні секунди бачив поворот у той бік — підтверджено
+    const y = this._yawChange(9);
+    if (y !== null && Math.sign(y) === Math.sign(m.cw) && Math.abs(y) > 0.5 * Math.abs(m.cw)) { rl.confS = m.s; rl.holdM = null; return; }
+    if (rl.holdM !== m) { rl.holdM = m; rl.holdT = 0; }
+    rl.s = m.s + 20;
+    if (!(r.stationary || (this._idle && this._sensorsLive()))) rl.holdT += dt;
+    // якщо ми самі могли забігти вперед (невизначеність σ), авто ще треба доїхати до повороту
+    if (rl.holdT > 8 + 2 * Math.sqrt(rl.Pss) / Math.max(5, rl.v)) { this.state.rlMissed = (this.state.rlMissed || 0) + 1; this._rlStop(); }
+  }
+  _rlMeasS(z, R) {
+    const rl = this.rl, y = z - rl.s, S = rl.Pss + R, Ks = rl.Pss / S, Kv = rl.Psv / S;
+    rl.s += Ks * y; rl.v = Math.max(0, Math.min(45, rl.v + Kv * y));
+    const Pss = (1 - Ks) * rl.Pss, Psv = (1 - Ks) * rl.Psv, Pvv = rl.Pvv - Kv * rl.Psv;
+    rl.Pss = Math.max(1, Pss); rl.Psv = Psv; rl.Pvv = Math.max(0.05, Pvv); rl.P = rl.Pss;
+  }
+  _rlMeasV(z, R) {
+    const rl = this.rl, y = z - rl.v, S = rl.Pvv + R, Ks = rl.Psv / S, Kv = rl.Pvv / S;
+    rl.s += Ks * y; rl.v = Math.max(0, Math.min(45, rl.v + Kv * y));
+    const Pss = rl.Pss - Ks * rl.Psv, Psv = (1 - Kv) * rl.Psv, Pvv = (1 - Kv) * rl.Pvv;
+    rl.Pss = Math.max(1, Pss); rl.Psv = Psv; rl.Pvv = Math.max(0.05, Pvv); rl.P = rl.Pss;
+  }
+  // Позиція (вежі / Wi-Fi) уточнює, ДЕ ми на маршруті, але не зводить з нього:
+  // проєкцію беремо лише поблизу поточної оцінки, а збоку від маршруту фікс ігноруємо.
+  // Раніше вежі в режимі «по маршруту» не враховувались зовсім — точка йшла лише за темпом.
+  _rlMeasure(xy, sigma, trusted = false) {
+    const rl = this.rl, R = this.route; if (!rl || !R) return false;
+    const win = trusted ? Math.max(4000, 3 * Math.sqrt(rl.Pss) + 2 * sigma) : Math.max(1500, 3 * Math.sqrt(rl.Pss) + 2 * sigma);
+    const i0 = this._routeIdx(rl.s - win), i1 = this._routeIdx(rl.s + win);
+    let best = null;
+    for (let i = i0; i <= i1; i++) {
+      const e = R.edges[i], a = this.g.pointOnEdge(e, 0), b = this.g.pointOnEdge(e, this.g.len[e]);
+      const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+      let u = ((xy[0] - a[0]) * dx + (xy[1] - a[1]) * dy) / L2; u = Math.max(0, Math.min(1, u));
+      const d = Math.hypot(xy[0] - a[0] - dx * u, xy[1] - a[1] - dy * u), s = R.cum[i] + u * this.g.len[e];
+      // серед рівно близьких точок — та, що ближче до нашої оцінки (маршрут може петляти)
+      const cost = d * d / (sigma * sigma) + (s - rl.s) ** 2 / (rl.Pss + sigma * sigma);
+      if (!best || cost < best.cost) best = { d, s, cost };
+    }
+    if (!best || best.d > 2.5 * sigma + 50) return false;
+    const y = best.s - rl.s;
+    if (y * y > 16 * (rl.Pss + sigma * sigma)) {
+      // Wi-Fi не підробляють: якщо він на маршруті, а ми далеко — помилялись ми. Переставляємо точку,
+      // швидкість лишаємо, але довіряємо їй менше. Вежі (грубі) так не переставляють.
+      if (!trusted) return false;
+      rl.s = best.s; rl.Pss = sigma * sigma; rl.Psv = 0; rl.Pvv = Math.max(rl.Pvv, 16); rl.P = rl.Pss;
+      if (y > 0 && rl.v < 8) rl.v = Math.min(30, rl.v + 6);   // відставали — значить, їхали швидше
+      this.state.rlFixes = (this.state.rlFixes || 0) + 1;
+      this._rlConfirmTo(rl.s - Math.max(60, sigma));
+      if (y < 0) {   // відкотились назад — повороти попереду знову не підтверджені
+        let last = rl.s - 30; for (const x of this.route.man) if (!x.soft && x.s <= rl.s - 5) last = x.s;
+        rl.confS = Math.min(rl.confS, last); rl.holdM = null;
+      }
+      return true;
+    }
+    this._rlMeasS(best.s, sigma * sigma);
+    this.state.rlFixes = (this.state.rlFixes || 0) + 1;
+    if (trusted) this._rlConfirmTo(rl.s - Math.max(60, sigma));
+    return true;
+  }
+  // Wi-Fi каже, що ми вже за поворотом — значить, його проїхали, хоч гіроскоп і не впізнав.
+  _rlConfirmTo(s) {
     const rl = this.rl; if (!rl) return;
-    const ds = v * rl.k * dt;
-    rl.s = Math.min(this.route.total, rl.s + ds); rl.sinceSync += ds;
+    for (const x of this.route.man) if (!x.soft && x.s <= s && x.s > rl.confS) rl.confS = x.s;
+    if (rl.holdM && rl.holdM.s <= rl.confS) rl.holdM = null;
   }
   _rlShow() {
     const rl = this.rl; if (!rl) return;
@@ -567,6 +716,7 @@ export class NavEngine {
         const off = dist(this.state.xy, xy);
         // iOS завищує похибку «веж»: у журналі тривоги центр кола ±1400 м був ~200 м від справжнього місця.
         const rEff = Math.min(acc * 0.6, 600);
+        if (!leadFresh && this.rl) this._rlMeasure(xy, 0.55 * acc);
         if (!leadFresh && off > rEff) this.pf.reseedAround(xy, Math.min(acc, 700), 0.6);
         if (!leadFresh) this.pf.weightByPosition(xy, Math.min(acc * 0.5, 450));
         if (!leadFresh) this._lbHeading();
@@ -624,6 +774,12 @@ export class NavEngine {
     this.state.leadAcc = acc;
     this.lastGoodGps = { t: fix.t, xy };
     if (kind === 'wifi') this._lbPush(xy, Math.max(30, 0.6 * acc)); else this._lb = null;
+    // По маршруту Wi-Fi уточнює місце на маршруті. Два Wi-Fi-фікси поспіль далеко від маршруту —
+    // справжній з'їзд: тоді відпускаємо маршрут і ведемо за Wi-Fi (а застосунок перебудує маршрут).
+    if (kind === 'wifi' && this.rl) {
+      if (this._rlMeasure(xy, Math.max(30, 0.6 * acc), true)) this.rl.offWifi = 0;
+      else if (++this.rl.offWifi >= 2) this.rl = null;
+    }
     this.lastFixWall = now;
     if (kind === 'gnss') { this.lastGnssWall = now; this.state.source = 'gps'; }
     else {
@@ -860,12 +1016,12 @@ export class NavEngine {
       this.state.source = this.pf.p.length ? 'dr' : 'none';
       if (this.state.gps === 'ok' || this.state.gps === 'wifi') this.state.gps = hadGnss ? 'jammed' : 'lost';
     }
-    if (this.state.source === 'dr' && this.route && !this.rl && now - (this._rlTryT || 0) > 5) {
+    if ((this.state.source === 'dr' || this.state.source === 'wifi') && this.route && !this.rl && now - (this._rlTryT || 0) > 5) {
       this._rlTryT = now; this._rlTry = true; this._rlStart(this.pf.estimate()?.xy); this._rlTry = false;
     }
     if (was !== this.state.source) {
-      if (this.state.source === 'dr' && (was === 'gps' || was === 'wifi')) { this._enterBlind(now); this._rlStart(this.state.xy); }
-      if (this.state.source === 'gps' || this.state.source === 'wifi') this.rl = null;
+      if (this.state.source === 'dr' && (was === 'gps' || was === 'wifi')) { this._enterBlind(now); if (!this.rl) this._rlStart(this.state.xy); }
+      if (this.state.source === 'gps') this.rl = null;
       else if (this.state.source === 'gps') this.pf.collapseSpeed();
       else if (this.state.source === 'wifi') this.pf.collapseSpeed();
     }
@@ -908,8 +1064,8 @@ export class NavEngine {
     this.state.coasting = src === 'dr';
     if (this.state.mode === 'calibrating') this.state.mode = 'tracking';
     if (!(v > 0.8)) { if (src === 'dr') this.state.speed = 0; return; }
-    this._showSpeed(v * (src === 'dr' ? (this.rl ? this.rl.k : this.pf.kMean()) : 1), dt);
-    if (this.rl && src === 'dr') this._rlAdvance(v, dt);
+    this._showSpeed(this.rl && src !== 'gps' ? this.rl.v : v * (src === 'dr' ? this.pf.kMean() : 1), dt);
+    if (this.rl && src !== 'gps') this._rlAdvance(v, dt);
     this.pf.step(v * dt, 0);
     if (lb && src === 'dr' && now - (this._lbHdgT || 0) > 2) { this._lbHdgT = now; this._lbHeading(now); }
     this._updateEstimate();
@@ -1005,6 +1161,7 @@ export class NavEngine {
     const g = this.gpsSnap;
     const src = this.state.source;
     if (!g || g.e < 0 || !(dt > 0) || (src !== 'gps' && src !== 'wifi')) return;
+    if (src === 'wifi' && this.rl) { this._rlShow(); return; }      // по маршруту точку веде фільтр маршруту
     if (this.now() - g.t > (src === 'gps' ? 8 : this.leadLostAfter)) return;
     if (src === 'wifi' && (this.state.stopped || (this._idle && this._sensorsLive()) || (this._wifiStill && this._startV(this.now()) === null))) { this._snapLag = 0; return; }   // стоїмо — точку не штовхаємо
     let ds = this.state.speed * (dt + (this._snapLag || 0));
@@ -1066,7 +1223,7 @@ export class NavEngine {
     this.state.s = est.s;
     this.state.mode = (this.motion.ready || this.state.source === 'gps' || this.state.source === 'wifi' || this.state.coasting) ? 'tracking' : 'calibrating';
     this.state.routeLock = false;
-    if (this.rl && this.state.source === 'dr') { this._rlShow(); this.state.mode = 'tracking'; return; }
+    if (this.rl && (this.state.source === 'dr' || this.state.source === 'wifi')) { this._rlShow(); this.state.mode = 'tracking'; return; }
 
     // У режимі GPS малюємо фікс, а не хмару — хмара лишається напоготові для офлайну.
     const g = this.gpsSnap;

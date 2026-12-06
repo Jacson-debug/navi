@@ -965,7 +965,10 @@ function updateTurn() {
     // та сама вулиця, лише прив'язка в зворотний бік (шум Wi-Fi) — це ще маршрут
     idx = R.idx.get(g.rev[st.edge.id]); d = st.s ?? 0;
   }
-  if (idx < 0 && st.xy) {
+  // Гіроскоп щойно побачив поворот, якого на маршруті немає, і рушій переніс точку на ту вулицю —
+  // це справжній з'їзд: «поруч із маршрутом» тут не рятуємо, одразу перебудовуємо.
+  const gyroOff = st.turnSnapT && Date.now() - st.turnSnapT < 15000 && !R.idx.has(st.edge.id) && !st.routeLock;
+  if (idx < 0 && st.xy && !gyroOff) {
     // Позиція без GPS «гуляє» на десятки метрів і на перехрестях чіпляється за сусідні вулиці.
     // Якщо ми поруч із маршрутом — ведемо далі, а не перебудовуємо (раніше саме тут маршрут
     // перебудовувався кожні 4 с, підказка зникала, і повороти пропускались).
@@ -996,7 +999,7 @@ function updateTurn() {
     const grace = st.source === 'gps' ? 3000 : 8000;
     const turnedOff = st.turnSnapT && now - st.turnSnapT < 15000 && !R.idx.has(st.edge.id);
     if ((now - S._offT > grace || turnedOff) && S.target && !S.routing && S.rebuildAt !== st.edge.id && now - (S.rebuildT || 0) > 4000) {
-      S.rebuildAt = st.edge.id; S.rebuildT = now;
+      S.rebuildAt = st.edge.id; S.rebuildT = now; logEvent('reroute', turnedOff || gyroOff ? 'gyro' : st.source);
       const to = S.routeInfo ? S.routeInfo.nodes[S.routeInfo.nodes.length - 1] : g.nearestNode([S.target.x, S.target.y]);
       S.routing = true;
       findRoute(st.edge.b, to, { maxExpand: 150000, timeoutMs: 5000 })
@@ -1221,6 +1224,14 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { try { localStorage.setItem(FIXLOG_KEY, JSON.stringify(S.fixLog)); } catch { } }
 });
 logEvent('start', document.getElementById('ver')?.textContent || '');
+// Що бачив водій: кожні 5 с — показана точка, швидкість і чи йде вона по маршруту.
+// Без цього з журналу видно лише сирі позиції від iOS, а не те, куди «вела» Наві.
+setInterval(() => {
+  const st = S.engine?.state; if (!S.fixLog || !st?.latlon || !S.sensorsOn) return;
+  const tag = st.routeLock ? 'маршрут' : S.routeInfo ? (S._offT ? 'поза' : 'на') : '';
+  S.fixLog.push([Date.now(), +st.latlon[0].toFixed(6), +st.latlon[1].toFixed(6), Math.round(st.spread || 0), +(st.speed || 0).toFixed(1),
+    st.heading != null ? Math.round(((st.heading * 180 / Math.PI) % 360 + 360) % 360) : '', 'est', st.source || '', tag, '']);
+}, 5000);
 
 function geoErr(err) {
   S.lastGeoErr = geoErrText(err); S.lastGeoErrAt = Date.now();
