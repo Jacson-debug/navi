@@ -1198,7 +1198,9 @@ function feedFix(pos, via) {
   const st = S.engine?.state;
   S.fixLog.push([Date.now(), +c.latitude.toFixed(6), +c.longitude.toFixed(6), Math.round(c.accuracy),
     c.speed == null || c.speed < 0 ? '' : +c.speed.toFixed(1), c.heading == null || c.heading < 0 ? '' : Math.round(c.heading),
-    via, st?.source || '', st?.gps || '']);
+    via, st?.source || '', st?.gps || '',
+    // вік позиції: iOS під тривогою віддає давні кешовані координати — так їх видно в журналі
+    Math.max(0, Math.round((Date.now() - pos.timestamp) / 100) / 10)]);
   if (S.fixLog.length > 3000) S.fixLog.splice(0, 800);
 }
 setInterval(() => { try { localStorage.setItem(FIXLOG_KEY, JSON.stringify(S.fixLog)); } catch { S.fixLog.splice(0, 1500); } }, 20000);
@@ -1821,7 +1823,7 @@ $('btnAutoRec').addEventListener('click', () => {
 
 async function shareFixLog() {
   if (!S.fixLog.length) { toast('Журнал позицій порожній'); return false; }
-  const head = 'час,lat,lon,похибка_м,швидкість_мс,курс,звідки,режим,стан\n';
+  const head = 'час,lat,lon,похибка_м,швидкість_мс,курс,звідки,режим,стан,вік_с\n';
   const csv = head + S.fixLog.map(r => [new Date(r[0]).toISOString(), ...r.slice(1)].join(',')).join('\n');
   const name = `navi-pozycii-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.csv`;
   const file = new File([csv], name, { type: 'text/csv' });

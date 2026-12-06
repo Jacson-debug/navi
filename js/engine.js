@@ -139,6 +139,60 @@ export class NavEngine {
     }
   }
 
+  // Швидкість «на довгій базі»: на трасі Wi-Fi-фікси бувають раз на 1–6 хв, вежі — раз на 20–60 с (±0.3–1.2 км).
+  // Окремо кожен шумний, але лінія через усі за 3 хв дає середній темп з точністю кількох м/с.
+  // Журнал 06.12 (Обухівська траса → Набережне, 70–110 км/год): без цього точка стояла й стрибала
+  // від вежі до вежі на 0.3–1.8 км.
+  _lbPush(xy, sigma) {
+    const now = this.now(), L = this._lb || (this._lb = []);
+    L.push([now, xy[0], xy[1], sigma]);
+    while (L.length && now - L[0][0] > 200) L.shift();
+    this._lbV = null;
+  }
+  _lbSpeed(now = this.now()) {
+    const L = this._lb; if (!L || L.length < 3) return null;
+    const last = L[L.length - 1][0];
+    if (now - last > 120 || last - L[0][0] < 60) return null;
+    if (this._lbV && this._lbV.n === L.length) return this._lbV.r;
+    let W = 0, tm = 0, xm = 0, ym = 0;
+    for (const [t, x, y, s] of L) { const w = 1 / (s * s); W += w; tm += w * t; xm += w * x; ym += w * y; }
+    tm /= W; xm /= W; ym /= W;
+    let stt = 0, stx = 0, sty = 0;
+    for (const [t, x, y, s] of L) { const w = 1 / (s * s), dt = t - tm; stt += w * dt * dt; stx += w * dt * (x - xm); sty += w * dt * (y - ym); }
+    let r = null;
+    if (stt > 0) {
+      const vx = stx / stt, vy = sty / stt, v = Math.hypot(vx, vy), sv = Math.sqrt(1 / stt);
+      // доріжки звивисті — пряма між точками коротша за шлях, тож ±10% і не більше 40 м/с
+      if (v - 2 * sv > 3) r = { v: Math.min(40, v * 1.05), sv, hdg: Math.atan2(vx, vy) };
+    }
+    this._lbV = { n: L.length, r };
+    return r;
+  }
+
+  // Напрям руху за кілька хвилин фіксів: без гіроскопа частинки на розвилках розходяться в усі боки
+  // і середнє стоїть на місці — даємо вагу тим, що їдуть у бік, куди зсуваються фікси.
+  _lbHeading(now = this.now()) {
+    const lb = this._lbSpeed(now);
+    if (!lb || lb.v < 8 || lb.sv > 0.35 * lb.v || !this.pf.p.length) return;
+    // і тим, що на дорозі, де така швидкість можлива: 90 км/год не їдуть двором чи ґрунтовкою
+    // (після пересіву біля вежі частинки сідали на проїзди поруч із трасою й застрягали там)
+    // Напрям — лише коли гіроскоп мовчить: з ним вибір на розвилках точніший, а середній напрям за 3 хв
+    // у місті з поворотами вводить в оману.
+    const g = this.g, vLow = lb.v - 1.5 * lb.sv, useHdg = !this._sensorsLive(now);
+    this.pf.weightBy(q => {
+      let wh = 1;
+      if (useHdg) {
+        let d = g.hdg[q.e] - lb.hdg;
+        while (d > Math.PI) d -= 2 * Math.PI;
+        while (d <= -Math.PI) d += 2 * Math.PI;
+        wh = Math.exp(-(d * d) / (2 * 0.8 * 0.8)) + 1e-3;
+      }
+      const cap = EDGE_SPEED_CAP[g.level(q.e)] || 36;
+      return wh * (vLow > cap + 2 ? 0.05 : 1);
+    });
+    if (this.pf.kSpread > 0) this.pf.collapseSpeed();   // темп виміряний — множники швидкості не потрібні
+  }
+
   _sensorsLive(now = this.now()) { return !!(this.lastMotionWall && now - this.lastMotionWall < 1.5 && this.motion.ready); }
 
   // З якою швидкістю (м/с) котити гіпотези зараз.
@@ -151,7 +205,12 @@ export class NavEngine {
       if (this._idle && this._sensorsLive(now)) return 0;
       const sv = this._startV(now);
       if (sv !== null && (this._wifiStill || this.vMeas < sv)) return sv;
-      return this._wifiStill ? 0 : this.vMeas;
+      if (this._wifiStill) return 0;
+      // На трасі Wi-Fi-фікси приходять парою за 1 с і «бачать» майже нуль, хоча авто йде 25 м/с:
+      // темп за кілька хвилин надійніший.
+      const lb = this._lbSpeed(now);
+      if (lb && this.vMeas < lb.v - 2 * lb.sv) return lb.v;
+      return this.vMeas;
     }
     // Наосліп рух вигадувати не можна: без доказу, що авто їде (виміряна швидкість за останні 2 хв
     // або вібрація рівня «їду», вивчена з GPS), точка стоїть. Інакше вона «їхала» 50 км/год, коли
@@ -161,6 +220,8 @@ export class NavEngine {
     // Кожна частинка ще й множить її на свій k — справжній темп відбирають повороти.
     const lvl = this.state.edge ? this.g.level(this.state.edge.id) : 3;
     const prior = TYPICAL_SPEED[lvl] || 11;
+    const lb = age > 20 ? this._lbSpeed(now) : null;
+    if (lb) return Math.min(lb.v, EDGE_SPEED_CAP[lvl] || 36);
     const last = this.vMeas > 2 ? this.vMeas : prior;
     const w = Math.exp(-age / 120);
     return w * last + (1 - w) * prior;
@@ -258,9 +319,10 @@ export class NavEngine {
 
   // Чи є докази, що авто зараз їде: свіжа виміряна швидкість, або дорожня вібрація з телефоном,
   // що не крутиться в руках (у тримачі крен/тангаж малі), протягом кількох секунд поспіль.
-  _movingEvidence(now) {
+  _movingEvidence(now, useLb = true) {
     if (this.vMeas > 2 && this.vMeasT && now - this.vMeasT < 120) return true;
     if (this._turnMoveT && now - this._turnMoveT < 60) return true;    // щойно повернули — авто їде
+    if (useLb && this._lbSpeed(now)) return true;                       // фікси за кілька хвилин рухаються — їдемо
     if (!this._sensorsLive(now)) return false;
     const m = this.motion;
     const learned = m.lvlParked != null && m.lvlMoving != null && m.lvlMoving > m.lvlParked * 2;
@@ -439,7 +501,7 @@ export class NavEngine {
         // Та сама координата, що й щойно, без «розмивання» похибки — це «ви досі тут» (у приміщенні iOS
         // так і робить). Не новий рух, але й не «сигналу нема»: тримаємо Wi-Fi живим і кажемо «стоїмо».
         const L = this._lastNetFix;
-        if (L && L.key === key && acc <= L.acc * 1.3 + 5 && kind === 'wifi' && !this.state.spoof && !this._movingEvidence(nowW) && this._startV(nowW) === null) {
+        if (L && L.key === key && acc <= L.acc * 1.3 + 5 && kind === 'wifi' && !this.state.spoof && !this._movingEvidence(nowW, false) && this._startV(nowW) === null) {
           if (this.lastGoodGps) this.lastGoodGps.t = fix.t;      // місце підтверджене — це не «перерва»
           this.prevCand = { t: fix.t, xy: this.proj.toXY(fix.lat, fix.lon), acc };
           this.lastWifiWall = nowW; this.lastFixWall = nowW; L.acc = Math.min(L.acc, acc);
@@ -489,6 +551,13 @@ export class NavEngine {
     if (kind === 'net') {
       // Лише вежі: не веде, а не дає розбігтися. Коли нічого точнішого давно немає —
       // пересіваємо гіпотези в колі, щойно власна оцінка з нього вийшла.
+      // Вежі не підробляються. Якщо вони далеко від «останнього доброго» фіксу, а стільки за цей час
+      // не проїхати — той фікс був застарілий (iOS віддає давню кешовану позицію) або підмінений.
+      // Журнал 06.12: старт із давньої позиції за 5 км, і через неї 7 хв відкидались справжні Wi-Fi-фікси.
+      if (this.lastGoodGps && dist(xy, this.lastGoodGps.xy) > acc + 500 + 35 * Math.max(0, fix.t - this.lastGoodGps.t)) {
+        this.lastGoodGps = null; this.prevCand = null; this._lb = null; this.state.staleAnchor = (this.state.staleAnchor || 0) + 1;
+      }
+      this._lbPush(xy, 0.55 * acc);
       this.lastNet = { t: fix.t, xy, acc };
       this.state.net = { xy, acc, t: fix.t };
       this.lastFixWall = this.now();
@@ -500,6 +569,7 @@ export class NavEngine {
         const rEff = Math.min(acc * 0.6, 600);
         if (!leadFresh && off > rEff) this.pf.reseedAround(xy, Math.min(acc, 700), 0.6);
         if (!leadFresh) this.pf.weightByPosition(xy, Math.min(acc * 0.5, 450));
+        if (!leadFresh) this._lbHeading();
         this._updateEstimate();
       }
       return;
@@ -509,6 +579,11 @@ export class NavEngine {
     // Це не нова інформація: не тягнемо до неї точку і не вважаємо Wi-Fi «живим».
 
     // --- точний (gnss) або Wi-Fi-фікс: перевіряємо на підміну ---
+    // Wi-Fi-позицію РЕБ не підробляє (її рахують за точками доступу): її приймаємо одразу, якщо вона
+    // узгоджена з вежами або з нашою власною оцінкою. У журналі 01.12 через це правило добрий фікс
+    // ±52 м відкидався, і точка ще ~30 с стояла на старому місці.
+    const wifiOk = kind === 'wifi' && ((this.lastNet && fix.t - this.lastNet.t < 90 && dist(xy, this.lastNet.xy) < this.lastNet.acc + 2 * acc + 300)
+      || (this.state.xy && dist(xy, this.state.xy) < Math.max(400, (this.state.spread || 0) + 2 * acc)));
     let plausible = true;
     if (this.lastGoodGps) {
       const dt = Math.max(0.5, fix.t - this.lastGoodGps.t);
@@ -520,14 +595,11 @@ export class NavEngine {
     if (plausible && this.lastGoodGps && fix.t - this.lastGoodGps.t < 30 && this.state.xy && this.state.confidence > 0.5 && this.state.spread < 60) {
       if (dist(xy, this.state.xy) > 250 + 3 * acc) plausible = false;
     }
+    // Узгоджений з вежами Wi-Fi-фікс — правда, навіть якщо «останній добрий» далеко: той міг бути застарілим.
+    if (!plausible && wifiOk && this.lastNet && fix.t - this.lastNet.t < 90 && dist(xy, this.lastNet.xy) < this.lastNet.acc + 2 * acc + 300) plausible = true;
     // Після довгої перерви (РЕБ) перший же «точний» фікс не приймаємо наосліп: підміна часто
     // стрибає по кілометру щосекунди. Приймаємо, лише коли два фікси поспіль узгоджені між собою.
     const cand = this.prevCand; this.prevCand = { t: fix.t, xy, acc };
-    // Wi-Fi-позицію РЕБ не підробляє (її рахують за точками доступу): її приймаємо одразу, якщо вона
-    // узгоджена з вежами або з нашою власною оцінкою. У журналі 01.12 через це правило добрий фікс
-    // ±52 м відкидався, і точка ще ~30 с стояла на старому місці.
-    const wifiOk = kind === 'wifi' && ((this.lastNet && fix.t - this.lastNet.t < 90 && dist(xy, this.lastNet.xy) < this.lastNet.acc + 2 * acc + 300)
-      || (this.state.xy && dist(xy, this.state.xy) < Math.max(400, (this.state.spread || 0) + 2 * acc)));
     if (plausible && !wifiOk && (!this.lastGoodGps || fix.t - this.lastGoodGps.t > 30) && this.pf.p.length && this.state.xy) {
       if (!cand || fix.t - cand.t > 15 || dist(xy, cand.xy) > 35 * Math.max(0.5, fix.t - cand.t) + acc + cand.acc + 20) plausible = false;
     }
@@ -551,6 +623,7 @@ export class NavEngine {
     this.state.gps = kind === 'gnss' ? 'ok' : 'wifi';
     this.state.leadAcc = acc;
     this.lastGoodGps = { t: fix.t, xy };
+    if (kind === 'wifi') this._lbPush(xy, Math.max(30, 0.6 * acc)); else this._lb = null;
     this.lastFixWall = now;
     if (kind === 'gnss') { this.lastGnssWall = now; this.state.source = 'gps'; }
     else {
@@ -828,6 +901,9 @@ export class NavEngine {
     let v = src === 'wifi' ? (now - this.vMeasT < 15 ? this.vMeas : 0) : (this.coastV ?? 0);
     const age = now - (this.coastSince ?? now);
     if (src === 'dr' && age > 90) v *= Math.max(0, 1 - (age - 90) / 150);
+    // фікси на довгій базі показують, що їдемо, — котимося з їхнім темпом, без згасання
+    const lb = this._lbSpeed(now);
+    if (lb && !(src === 'wifi' && this._wifiStill) && (now - (this.vMeasT || 0) > 20 || v < lb.v - 2 * lb.sv)) v = lb.v;
     if (this.state.edge) v = Math.min(v, EDGE_SPEED_CAP[this.g.level(this.state.edge.id)] || 30);
     this.state.coasting = src === 'dr';
     if (this.state.mode === 'calibrating') this.state.mode = 'tracking';
@@ -835,6 +911,7 @@ export class NavEngine {
     this._showSpeed(v * (src === 'dr' ? (this.rl ? this.rl.k : this.pf.kMean()) : 1), dt);
     if (this.rl && src === 'dr') this._rlAdvance(v, dt);
     this.pf.step(v * dt, 0);
+    if (lb && src === 'dr' && now - (this._lbHdgT || 0) > 2) { this._lbHdgT = now; this._lbHeading(now); }
     this._updateEstimate();
     if (src === 'dr') {
       // Без датчиків ми лише припускаємо, що їдемо далі тим самим темпом: чесно показуємо, що це оцінка.

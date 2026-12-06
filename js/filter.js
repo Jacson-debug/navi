@@ -224,6 +224,13 @@ export class GraphParticleFilter {
     this._resample();
   }
 
+  // Довільна вага частинки: fn(q) → множник.
+  weightBy(fn) {
+    for (const q of this.p) q.w *= fn(q) + 1e-9;
+    this._normalize();
+    this._resample();
+  }
+
   _newK() {
     if (!(this.kSpread > 0)) return 1;
     return Math.max(0.35, Math.min(2.2, Math.exp(this.kSpread * randn(this.rng))));
