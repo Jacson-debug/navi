@@ -513,12 +513,31 @@ export class NavEngine {
     rl.sinceSync += rl.v * dt;
     const now = this.now();
     if (r) {
-      if (r.stationary || (this._idle && this._sensorsLive(now))) this._rlMeasV(0, 0.4 * 0.4);
+      // «Стоїмо» — не з кожного відліку датчика (50 разів/с одна мить тиші намертво зупиняла точку),
+      // а коли тиша тримається ≥1 с, і не частіше двох разів на секунду.
+      const stopNow = r.stationary || (this._idle && this._sensorsLive(now));
+      rl.stopT = stopNow ? (rl.stopT || 0) + dt : 0;
+      rl.movT = stopNow ? 0 : (rl.movT || 0) + dt;
+      if (rl.stopT >= 1 && now - (rl.v0T || 0) >= 0.5) { rl.v0T = now; this._rlMeasV(0, 0.6 * 0.6); }
       // v = a/ω приходить 50 разів/с і сильно корельоване — усереднюємо й подаємо раз на секунду
       if (r.vTurn != null) { rl.vt += r.vTurn; rl.vtN++; }
       if (now - rl.vtT >= 1) {
         if (rl.vtN >= 15) { const vt = rl.vt / rl.vtN; this._rlMeasV(vt, Math.max(1.5, 0.25 * vt) ** 2); }
         rl.vt = 0; rl.vtN = 0; rl.vtT = now;
+        // Рушили після зупинки: без цього швидкість по маршруту росла б лише з веж — точка «повзла» 1–3 м/с,
+        // коли авто вже їхало 30–40 км/год (журнал 11.12: за 1.5 хв відстала на ~700 м).
+        // Перші ~20 с — швидкість із розгону (акселерометр), далі — звичайна для дороги / темп за фіксами, слабко.
+        if (!(r.stationary || (this._idle && this._sensorsLive(now)))) {
+          const sv = this._startV(now);
+          if (sv !== null) this._rlMeasV(sv, 2 * 2);
+          // Далі: датчики ≥8 с не бачать зупинки, а швидкість по маршруту вдвічі нижча за звичайну для
+          // дороги (чи темп за фіксами) — підтягуємо до неї. Лише рятує від «повзання»; точніше скажуть
+          // повороти й фікси. На зупинці не діє: її датчики бачать (на старті 11.12 точка стояла правильно).
+          else if (rl.movT > 8) {
+            const vb = this._driveSpeed(now, false);
+            if (vb > 3 && rl.v < 0.5 * vb) this._rlMeasV(0.8 * vb, 3 * 3);
+          }
+        }
       }
     } else if (vBase > 0.5 && rl.Pvv > 25) {
       this._rlMeasV(vBase, 25);   // без датчиків: хоч якась опора для швидкості
@@ -778,7 +797,8 @@ export class NavEngine {
     // справжній з'їзд: тоді відпускаємо маршрут і ведемо за Wi-Fi (а застосунок перебудує маршрут).
     if (kind === 'wifi' && this.rl) {
       if (this._rlMeasure(xy, Math.max(30, 0.6 * acc), true)) this.rl.offWifi = 0;
-      else if (++this.rl.offWifi >= 2) this.rl = null;
+      // точний Wi-Fi (≤60 м) далеко від маршруту — досить одного (11.12 чекали другого 34 с)
+      else if (acc <= 60 || ++this.rl.offWifi >= 2) this.rl = null;
     }
     this.lastFixWall = now;
     if (kind === 'gnss') { this.lastGnssWall = now; this.state.source = 'gps'; }

@@ -21,7 +21,7 @@ const pct = (a, q) => { const s = [...a].sort((x, y) => x - y); return s.length 
 const all = { err: [], sp: [], off: 0, n: 0 };
 for (let k = +(process.env.K0 || 0); k < N; k++) {
   const [A, B] = TRIPS[k % TRIPS.length], rng = mulberry32(77 + k);
-  const sim = simulateDrive(g, nearNode(...A), nearNode(...B), { seed: 500 + k, cruise: 22 + rng() * 8, stopProb: 0.004, initialStop: 2, R: rotationMatrix(rng() * 6.28, 0.6 + rng() * 0.9, (rng() - 0.5) * 0.6), harsh: !!process.env.HARSH });
+  const sim = simulateDrive(g, nearNode(...A), nearNode(...B), { seed: 500 + k, cruise: process.env.CRUISE ? +process.env.CRUISE + rng() * 4 : 22 + rng() * 8, stopProb: 0.004, initialStop: +(process.env.STOP0 || 2), R: rotationMatrix(rng() * 6.28, 0.6 + rng() * 0.9, (rng() - 0.5) * 0.6), harsh: !!process.env.HARSH });
   let simT = 0;
   const eng = new NavEngine(g, { motion: { gravitySign: -1 }, filter: { rng: mulberry32(9 + k) }, now: () => simT });
   if (withRoute) eng.setRoute(sim.route.edges);
@@ -44,7 +44,7 @@ for (let k = +(process.env.K0 || 0); k < N; k++) {
     }
     if (i % 10 === 0) { eng.updateSource(); eng.tick(); }
     if (smp.t >= 25 && i % 50 === 0 && eng.state.xy) {
-      const e = dist(eng.state.xy, [tr.x, tr.y]); err.push(e); n++; if (e > 300) off++; if (eng.rl) rlN++; if (process.env.DBG && i % 1500 === 0 && eng.rl) { const pt = eng._routeProject([tr.x, tr.y]); console.log('  t', Math.round(smp.t), 'truth s', Math.round(pt.s), 'rl.s', Math.round(eng.rl.s), 'σ', Math.round(Math.sqrt(eng.rl.P)), 'v', tr.v.toFixed(1), 'rl.v', eng.rl.v.toFixed(1), 'σv', Math.sqrt(eng.rl.Pvv).toFixed(1), 'shown', eng.state.speed.toFixed(1), eng.state.source, 'err', Math.round(e)); } srcN[eng.state.source] = (srcN[eng.state.source] || 0) + 1;
+      const e = dist(eng.state.xy, [tr.x, tr.y]); err.push(e); n++; if (e > 300) off++; if (eng.rl) rlN++; if (process.env.DBG && i % 1500 === 0 && eng.rl) { const pt = eng._routeProject([tr.x, tr.y]); console.log('  t', Math.round(smp.t), 'truth s', Math.round(pt.s), 'rl.s', Math.round(eng.rl.s), 'σ', Math.round(Math.sqrt(eng.rl.P)), 'v', tr.v.toFixed(1), 'rl.v', eng.rl.v.toFixed(1), 'vBase', eng._driveSpeed(smp.t, false).toFixed(1), 'start', String(eng._startV(smp.t)), 'mov', eng._movingEvidence(smp.t), 'σv', Math.sqrt(eng.rl.Pvv).toFixed(1), 'shown', eng.state.speed.toFixed(1), eng.state.source, 'err', Math.round(e)); } srcN[eng.state.source] = (srcN[eng.state.source] || 0) + 1;
       sp.push(Math.abs(eng.state.speed - tr.v) * 3.6);
     }
   }

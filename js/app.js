@@ -1228,7 +1228,7 @@ logEvent('start', document.getElementById('ver')?.textContent || '');
 // Без цього з журналу видно лише сирі позиції від iOS, а не те, куди «вела» Наві.
 setInterval(() => {
   const st = S.engine?.state; if (!S.fixLog || !st?.latlon || !S.sensorsOn) return;
-  const tag = st.routeLock ? 'маршрут' : S.routeInfo ? (S._offT ? 'поза' : 'на') : '';
+  const tag = (st.routeLock ? 'маршрут' : S.routeInfo ? (S._offT ? 'поза' : 'на') : '') + (st.stopped || S.engine._idle ? ' стоп' : '');
   S.fixLog.push([Date.now(), +st.latlon[0].toFixed(6), +st.latlon[1].toFixed(6), Math.round(st.spread || 0), +(st.speed || 0).toFixed(1),
     st.heading != null ? Math.round(((st.heading * 180 / Math.PI) % 360 + 360) % 360) : '', 'est', st.source || '', tag, '']);
 }, 5000);
