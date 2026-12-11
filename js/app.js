@@ -172,6 +172,11 @@ async function loadExtra() {
     const r = await fetch('data/lanes.json');
     if (r.ok) { S.lanes = new Lanes(await r.json()); S._laneCache = null; }
   } catch (e) { logErr('lanes: ' + e.message); }
+  // Світлофори, нерівності, переїзди — «якорі» для ведення без GPS (рушій ставить точку до світлофора після зупинки)
+  try {
+    const r = await fetch('data/anchors.json');
+    if (r.ok) { S.anchors = await r.json(); if (S.engine) S.engine.setAnchors(S.anchors); }
+  } catch (e) { logErr('anchors: ' + e.message); }
 }
 
 // WebAssembly-рушій: виділяємо пам'ять і копіюємо в неї граф (≈ 46 МБ) один раз, коли карта вже завантажена.
@@ -2005,6 +2010,8 @@ function loop(now) {
   S.traffic = new TrafficMemory(`${graph.meta?.name || 'map'}|${graph.nNodes}|${graph.n}`);
   updateTrafficInfo();
   S.engine = new NavEngine(S.graph, { motion: { gravitySign: IS_IOS ? -1 : 1 } });
+  S.engine.onEvent = (kind, info) => logEvent(kind, info);   // світлофор/поштовх — у журнал позицій
+  if (S.anchors) S.engine.setAnchors(S.anchors);
   if (real) { for (const f of geoQueue.splice(0)) S.engine.pushGps(f); if (S.engine.state.xy) S.follow = true; } else geoQueue.length = 0;
   S.voice = new Voice(); refreshSoundBtn();
   if (S.voice.mode === 'voice') S.voice.loadPack().then(refreshSoundBtn);

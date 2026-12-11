@@ -44,7 +44,9 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
     segs.push({ a: pts[i], b: pts[i + 1], len: dist(pts[i], pts[i + 1]), hdg: hdgOf(pts[i], pts[i + 1]), vmax: Math.max(2, vmax) });
   }
   // зупинка на початку сегмента i (перехрестя). У «жорсткому» режимі — як справжні світлофори: 10–50 с.
-  const stops = segs.map(() => rng() < stopProb ? (opts.harsh ? (rng() < 0.6 ? 10 + rng() * 40 : 2 + rng() * 6) : 2 + rng() * 6) : 0);
+  const stops = segs.map(() => rng() < stopProb ? (opts.harsh ? (rng() < 0.6 ? 10 + rng() * 40 : 2 + rng() * 6) : (opts.stopLong ? 4 + rng() * 26 : 2 + rng() * 6)) : 0);
+  // світлофори (opts.signals — вузли): червоне з імовірністю signalProb, стоїмо 8–60 с
+  if (opts.signals) for (let i = 1; i < segs.length; i++) if (opts.signals.has(r.nodes[i]) && rng() < (opts.signalProb ?? 0.5)) stops[i] = Math.max(stops[i], 8 + rng() * 52);
 
   const truth = [], samples = [];
   let t = 0, v = 0, si = 0, s = 0; // поточний сегмент і відстань на ньому

@@ -100,12 +100,31 @@ export class NavEngine {
         let vv = 0; for (const v of w) vv += (v[0] - mx) ** 2 + (v[1] - my) ** 2 + (v[2] - mz) ** 2;
         const vib = Math.sqrt(vv / n), gyr = Math.hypot(sample.gyro[0], sample.gyro[1], sample.gyro[2]);
         this._vibStd = vib;
-        const trusty = (this.state.source === 'gps' && this.vMeas > 6) || (r.vTurn != null && r.vTurn > 5);
+        // Еталон — лише на рівному ходу за GPS: на поворотах (раніше вчили й там) у «тремтіння» потрапляло
+        // доцентрове прискорення, еталон роздувався, і на малій швидкості рушій вважав, що стоїмо (симуляція 12.12).
+        const trusty = this.state.source === 'gps' && this.vMeas > 6 && Math.abs(r.yawRate) < 0.05;
         if (trusty && !r.handled) this._vibRef = this._vibRef == null ? vib : this._vibRef * 0.995 + vib * 0.005;
-        const thr = this._vibRef != null ? Math.max(0.05, 0.4 * this._vibRef) : 0.15;
+        // поріг не вище 0.2 м/с²: еталон, вивчений на трасі, не має «зупиняти» повільну їзду містом
+        const thr = this._vibRef != null ? Math.min(0.2, Math.max(0.05, 0.4 * this._vibRef)) : 0.15;
         const quiet = vib < thr && gyr < 0.08 && !r.handled;
         this._idleT = quiet ? (this._idleT || 0) + r.dt : 0;
         this._idle = this._idleT > 2;
+      }
+    }
+    // Поштовх по вертикалі («лежачий», колії, вибоїна). Поки лише в журнал — разом з відстанню до
+    // найближчої нерівності/переїзду на маршруті: так перевіримо, чи можна по них ставити точку.
+    if (sample.lin && this.motion.up && !r.stationary && !r.handled) {
+      const u = this.motion.up, av = Math.abs(sample.lin[0] * u[0] + sample.lin[1] * u[1] + sample.lin[2] * u[2]);
+      if (av > 4.5 && now - (this._joltT || -1e9) > 5) {
+        this._joltT = now;
+        let info = 'поштовх ' + av.toFixed(1);
+        const A = this.route && this.route.anc, rl = this.rl;
+        if (A && rl) {
+          let d2 = null, d3 = null;
+          for (const a of A) { const d = a.s - rl.s; if (a.k === 2 && (d2 === null || Math.abs(d) < Math.abs(d2))) d2 = d; if (a.k === 3 && (d3 === null || Math.abs(d) < Math.abs(d3))) d3 = d; }
+          info += ' нерівн ' + (d2 === null ? '-' : Math.round(d2)) + ' переїзд ' + (d3 === null ? '-' : Math.round(d3)) + ' σ ' + Math.round(Math.sqrt(rl.Pss));
+        }
+        this._event('jolt', info);
       }
     }
     // Момент рушання після зупинки: Wi-Fi ще 10–20 с «бачить» стоянку, а авто вже їде.
@@ -417,6 +436,7 @@ export class NavEngine {
       this.route.man.push({ s: s0, cw: d, half: 80, soft: true });
     }
     this.route.man.sort((a, b) => a.s - b.s);
+    this.route.anc = this._routeAnchors();
   }
   _routeIdx(s) {
     const c = this.route.cum; let lo = 0, hi = this.route.edges.length - 1;
@@ -518,6 +538,13 @@ export class NavEngine {
       const stopNow = r.stationary || (this._idle && this._sensorsLive(now));
       rl.stopT = stopNow ? (rl.stopT || 0) + dt : 0;
       rl.movT = stopNow ? 0 : (rl.movT || 0) + dt;
+      // Стоїмо ≥3 с — запам'ятовуємо, де (за оцінкою). Якщо після цього 12 с їхали без зупинок, то, ймовірно,
+      // це був світлофор, а не затор: найближчий світлофор маршруту — «якір». Поки що ЛИШЕ В ЖУРНАЛ:
+      // у симуляції з заторами прив'язка більше шкодила, ніж допомагала (p90 471 → 508 м) — спершу
+      // перевіримо на справжніх поїздках, як часто зупинка справді біля світлофора.
+      if (rl.stopT >= ((globalThis.NAVI_ANCT || {}).minStop ?? 3) && !rl.stopRec) { rl.stopRec = true; rl.stop = { s: rl.s, P: rl.Pss }; }
+      if (!stopNow) rl.stopRec = false;
+      if (rl.stop && rl.movT >= 12) { const st = rl.stop; rl.stop = null; this._rlLightAnchor(st); }
       if (rl.stopT >= 1 && now - (rl.v0T || 0) >= 0.5) { rl.v0T = now; this._rlMeasV(0, 0.6 * 0.6); }
       // v = a/ω приходить 50 разів/с і сильно корельоване — усереднюємо й подаємо раз на секунду
       if (r.vTurn != null) { rl.vt += r.vTurn; rl.vtN++; }
@@ -564,6 +591,72 @@ export class NavEngine {
     if (!(r.stationary || (this._idle && this._sensorsLive()))) rl.holdT += dt;
     // якщо ми самі могли забігти вперед (невизначеність σ), авто ще треба доїхати до повороту
     if (rl.holdT > 8 + 2 * Math.sqrt(rl.Pss) / Math.max(5, rl.v)) { this.state.rlMissed = (this.state.rlMissed || 0) + 1; this._rlStop(); }
+  }
+  // Світлофор: стояли в st.s (±√P), найімовірніший світлофор маршруту поруч — туди й ставимо (з поправкою на
+  // пройдене після рушання). Лише якщо він помітно ймовірніший за сусідній — інакше не вгадуємо.
+  _rlLightAnchor(st) {
+    const rl = this.rl, A = this.route && this.route.anc;
+    if (!rl || !A || !A.length || globalThis.NAVI_NOANCH) return;
+    const T = globalThis.NAVI_ANCT || {}, OFF = T.off ?? 15, sg = Math.sqrt(st.P), W = Math.max(T.w0 ?? 80, (T.wk ?? 2.5) * sg), cl = [];
+    for (const a of A) {
+      if (a.k !== 1 || a.s < st.s - W - 60) continue;
+      if (a.s > st.s + W + 60) break;
+      const c = cl[cl.length - 1];
+      if (c && a.s - c.last < 50) { c.last = a.s; continue; }   // кілька світлофорів одного перехрестя
+      cl.push({ s: a.s, last: a.s });
+    }
+    // стоп-лінія ~15 м перед світлофором (ще й черга): z = s − 15, σ 25 м
+    const var0 = st.P + 25 * 25;
+    const c = cl.map(x => ({ s: x.s, d: x.s - OFF - st.s })).filter(x => Math.abs(x.d) <= W).sort((p, q) => Math.abs(p.d) - Math.abs(q.d));
+    if (!c.length) { this._event('anchor', 'стоп без світлофора ±' + Math.round(W)); return; }
+    if (c.length > 1 && (c[1].d * c[1].d - c[0].d * c[0].d) / (2 * var0) < Math.log(4)) {
+      this._event('anchor', 'світлофорів ' + c.length + ' ±' + Math.round(W) + ', не вгадую'); return;
+    }
+    const dz = c[0].d, travelled = Math.max(0, rl.s - st.s), on = !!globalThis.NAVI_ANC_ON;
+    if (on) {
+      this._rlMeasS(rl.s + dz, (T.r0 ?? 25) ** 2 + ((T.rk ?? 0.2) * travelled) ** 2);
+      this.state.rlAnchors = (this.state.rlAnchors || 0) + 1;
+    }
+    this._event('anchor', 'світлофор ' + (dz >= 0 ? '+' : '') + Math.round(dz) + ' м, σ ' + Math.round(sg) + (on ? '' : ' (лише журнал)'));
+  }
+  _event(kind, info) { try { this.onEvent && this.onEvent(kind, info); } catch { } }
+  // Якорі з карти (data/anchors.json): 1 — світлофор, 2 — нерівність, 3 — переїзд через колії.
+  setAnchors(d) {
+    const n = d && d.x ? d.x.length : 0;
+    if (!n) { this.anc = null; return; }
+    const C = 200, grid = new Map(), x = Float32Array.from(d.x), y = Float32Array.from(d.y), k = Uint8Array.from(d.k);
+    for (let i = 0; i < n; i++) {
+      const key = Math.floor(x[i] / C) * 100000 + Math.floor(y[i] / C);
+      let a = grid.get(key); if (!a) grid.set(key, a = []); a.push(i);
+    }
+    this.anc = { x, y, k, grid, C };
+    if (this.route) this.route.anc = this._routeAnchors();
+  }
+  // Якорі вздовж маршруту: ті, що не далі 15 м від його ліній, з відстанню s від початку.
+  _routeAnchors() {
+    const A = this.anc, R = this.route; if (!A || !R) return [];
+    const out = [], C = A.C, g = this.g;
+    for (let i = 0; i < R.edges.length; i++) {
+      const e = R.edges[i], len = g.len[e], a = g.pointOnEdge(e, 0), b = g.pointOnEdge(e, len);
+      const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+      const cx0 = Math.floor((Math.min(a[0], b[0]) - 15) / C), cx1 = Math.floor((Math.max(a[0], b[0]) + 15) / C);
+      const cy0 = Math.floor((Math.min(a[1], b[1]) - 15) / C), cy1 = Math.floor((Math.max(a[1], b[1]) + 15) / C);
+      for (let cx = cx0; cx <= cx1; cx++) for (let cy = cy0; cy <= cy1; cy++) {
+        const list = A.grid.get(cx * 100000 + cy); if (!list) continue;
+        for (const j of list) {
+          let u = ((A.x[j] - a[0]) * dx + (A.y[j] - a[1]) * dy) / L2;
+          if (u < -0.05 || u > 1.05) continue;
+          u = Math.max(0, Math.min(1, u));
+          if (Math.hypot(A.x[j] - a[0] - dx * u, A.y[j] - a[1] - dy * u) > 15) continue;
+          out.push({ s: R.cum[i] + u * len, k: A.k[j], j });
+        }
+      }
+    }
+    out.sort((p, q) => p.s - q.s);
+    // той самий якір на двох сусідніх ребрах (у вузлі) — один раз, якщо поруч
+    const res = [], last = new Map();
+    for (const o of out) { const l = last.get(o.j); if (l !== undefined && o.s - l < 30) continue; last.set(o.j, o.s); res.push(o); }
+    return res;
   }
   _rlMeasS(z, R) {
     const rl = this.rl, y = z - rl.s, S = rl.Pss + R, Ks = rl.Pss / S, Kv = rl.Psv / S;

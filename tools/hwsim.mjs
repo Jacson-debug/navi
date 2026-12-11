@@ -7,6 +7,12 @@ import { NavEngine } from '../js/engine.js';
 import { simulateDrive, rotationMatrix } from '../js/simulator.js';
 import { mulberry32, dist, randn } from '../js/geo.js';
 if (process.env.NOSOFT) globalThis.NAVI_NOSOFT = 1;
+if (process.env.NOANCH) globalThis.NAVI_NOANCH = 1;
+if (process.env.ANCON) globalThis.NAVI_ANC_ON = 1;   // прив'язка до світлофорів (у застосунку поки вимкнена)
+if (process.env.ANCT) globalThis.NAVI_ANCT = JSON.parse(process.env.ANCT);
+// SIG=1 — світлофори на перехрестях великих вулиць (якорі рушія + червоне в симуляції); CITY=1 — поїздки містом;
+// JAM=0.03 — ще й зупинки в заторах будь-де (4–30 с); OSF=1 — гравітацію відділяє «iOS» (як у справжньому
+// iPhone; без цього зупинки детектор майже не бачить), QUIET=1 — ще й тихий акселерометр.
 const N = +(process.argv[2] || 3), withRoute = (process.argv[3] || 'route') === 'route';
 const g = RoadGraph.fromBinary(fs.readFileSync(new URL('../data/graph.bin', import.meta.url)).buffer.slice(0));
 const tmp = new NavEngine(g); const P = tmp.proj;
@@ -17,18 +23,40 @@ const TRIPS = [
   [[50.4400, 30.6300], [50.5100, 30.8000]],   // лівий берег → Бровари
   [[50.4560, 30.3650], [50.5200, 30.2500]],   // Святошин → Ірпінь
 ];
+const TRIPS_CITY = [
+  [[50.4530, 30.4570], [50.4270, 30.5390]],   // Лук'янівка → Печерськ
+  [[50.5050, 30.4980], [50.4420, 30.4890]],   // Оболонь → Вокзал
+  [[50.4280, 30.6230], [50.4470, 30.5220]],   // Дарниця → Хрещатик
+  [[50.3800, 30.4600], [50.4650, 30.5150]],   // Теремки → Поділ
+];
+if (process.env.CITY) TRIPS.splice(0, TRIPS.length, ...TRIPS_CITY);
+let SIGNALS = null, ANCH = null;
+if (process.env.SIG) {
+  const r0 = mulberry32(4242); SIGNALS = new Set(); const ax = [], ay = [];
+  for (let nd = 0; nd < g.nNodes; nd++) {
+    const out = g.outEdges(nd); if (out.length < 3) continue;
+    let lv = 0; for (const e of out) lv = Math.max(lv, g.level(e));
+    if (lv < 4 || r0() > 0.4) continue;
+    SIGNALS.add(nd); const [x, y] = g.nodeXY(nd); ax.push(x); ay.push(y);
+  }
+  ANCH = { x: ax, y: ay, k: ax.map(() => 1) };
+  console.log('світлофорів (синтетичних):', ax.length);
+}
 const pct = (a, q) => { const s = [...a].sort((x, y) => x - y); return s.length ? Math.round(s[Math.floor(q * (s.length - 1))]) : null; };
 const all = { err: [], sp: [], off: 0, n: 0 };
 for (let k = +(process.env.K0 || 0); k < N; k++) {
   const [A, B] = TRIPS[k % TRIPS.length], rng = mulberry32(77 + k);
-  const sim = simulateDrive(g, nearNode(...A), nearNode(...B), { seed: 500 + k, cruise: process.env.CRUISE ? +process.env.CRUISE + rng() * 4 : 22 + rng() * 8, stopProb: 0.004, initialStop: +(process.env.STOP0 || 2), R: rotationMatrix(rng() * 6.28, 0.6 + rng() * 0.9, (rng() - 0.5) * 0.6), harsh: !!process.env.HARSH });
+  const sim = simulateDrive(g, nearNode(...A), nearNode(...B), { seed: 500 + k, cruise: process.env.CRUISE ? +process.env.CRUISE + rng() * 4 : 22 + rng() * 8, stopProb: +(process.env.JAM || 0.004), stopLong: !!process.env.JAM, signals: SIGNALS, accNoise: process.env.QUIET ? 0.03 : undefined, osFusion: !!(process.env.OSF || process.env.QUIET), initialStop: +(process.env.STOP0 || 2), R: rotationMatrix(rng() * 6.28, 0.6 + rng() * 0.9, (rng() - 0.5) * 0.6), harsh: !!process.env.HARSH });
   let simT = 0;
   const eng = new NavEngine(g, { motion: { gravitySign: -1 }, filter: { rng: mulberry32(9 + k) }, now: () => simT });
+  if (ANCH) eng.setAnchors(ANCH);
+  let curTr = null;
+  if (process.env.EVT) eng.onEvent = (k, i) => console.log('   ', Math.round(simT), k, i, eng.rl && curTr ? `| rl.s ${Math.round(eng.rl.s)} правда ${Math.round(eng._routeProject([curTr.x, curTr.y]).s)} v ${curTr.v.toFixed(1)}` : '');
   if (withRoute) eng.setRoute(sim.route.edges);
   let lastNet = -100, lastWifi = 0, lastGps = -10;
   const err = [], sp = []; let off = 0, n = 0, rlN = 0; const srcN = {};
   for (let i = 0; i < sim.samples.length; i++) {
-    const smp = sim.samples[i], tr = sim.truth[i]; simT = smp.t;
+    const smp = sim.samples[i], tr = sim.truth[i]; simT = smp.t; curTr = tr;
     eng.pushMotion(smp);
     if (smp.t < 20 && smp.t - lastGps >= 1) {
       lastGps = smp.t; const [lat, lon] = P.toLL(tr.x, tr.y);
@@ -44,11 +72,11 @@ for (let k = +(process.env.K0 || 0); k < N; k++) {
     }
     if (i % 10 === 0) { eng.updateSource(); eng.tick(); }
     if (smp.t >= 25 && i % 50 === 0 && eng.state.xy) {
-      const e = dist(eng.state.xy, [tr.x, tr.y]); err.push(e); n++; if (e > 300) off++; if (eng.rl) rlN++; if (process.env.DBG && i % 1500 === 0 && eng.rl) { const pt = eng._routeProject([tr.x, tr.y]); console.log('  t', Math.round(smp.t), 'truth s', Math.round(pt.s), 'rl.s', Math.round(eng.rl.s), 'σ', Math.round(Math.sqrt(eng.rl.P)), 'v', tr.v.toFixed(1), 'rl.v', eng.rl.v.toFixed(1), 'vBase', eng._driveSpeed(smp.t, false).toFixed(1), 'start', String(eng._startV(smp.t)), 'mov', eng._movingEvidence(smp.t), 'σv', Math.sqrt(eng.rl.Pvv).toFixed(1), 'shown', eng.state.speed.toFixed(1), eng.state.source, 'err', Math.round(e)); } srcN[eng.state.source] = (srcN[eng.state.source] || 0) + 1;
+      const e = dist(eng.state.xy, [tr.x, tr.y]); err.push(e); n++; if (e > 300) off++; if (eng.rl) rlN++; if (process.env.DBG && i % 1500 === 0 && eng.rl) { const pt = eng._routeProject([tr.x, tr.y]); console.log('  t', Math.round(smp.t), 'truth s', Math.round(pt.s), 'rl.s', Math.round(eng.rl.s), 'σ', Math.round(Math.sqrt(eng.rl.P)), 'v', tr.v.toFixed(1), 'rl.v', eng.rl.v.toFixed(1), 'vBase', eng._driveSpeed(smp.t, false).toFixed(1), 'start', String(eng._startV(smp.t)), 'mov', eng._movingEvidence(smp.t), 'σv', Math.sqrt(eng.rl.Pvv).toFixed(1), 'shown', eng.state.speed.toFixed(1), eng.state.source, 'stp', eng.state.stopped, 'idle', !!eng._idle, 'hold', !!eng.rl.holdM, 'movT', Math.round(eng.rl.movT || 0), 'err', Math.round(e)); } srcN[eng.state.source] = (srcN[eng.state.source] || 0) + 1;
       sp.push(Math.abs(eng.state.speed - tr.v) * 3.6);
     }
   }
-  console.log(`поїздка ${k}: ${(sim.total / 1000).toFixed(1)} км, ${Math.round(sim.duration / 60)} хв | похибка медіана ${pct(err, .5)} м, p90 ${pct(err, .9)} м, >300 м ${Math.round(100 * off / n)}% | швидкість ±${pct(sp, .5)} км/год (p90 ${pct(sp, .9)}) | синхр. ${eng.state.rlSyncs || 0}, фікси→маршрут ${eng.state.rlFixes || 0}, пропущ. ${eng.state.rlMissed || 0}, по маршруту ${Math.round(100 * rlN / n)}% ${JSON.stringify(srcN)}`);
+  console.log(`поїздка ${k}: ${(sim.total / 1000).toFixed(1)} км, ${Math.round(sim.duration / 60)} хв | похибка медіана ${pct(err, .5)} м, p90 ${pct(err, .9)} м, >300 м ${Math.round(100 * off / n)}% | швидкість ±${pct(sp, .5)} км/год (p90 ${pct(sp, .9)}) | якорі ${eng.state.rlAnchors || 0}, синхр. ${eng.state.rlSyncs || 0}, фікси→маршрут ${eng.state.rlFixes || 0}, пропущ. ${eng.state.rlMissed || 0}, по маршруту ${Math.round(100 * rlN / n)}% ${JSON.stringify(srcN)}`);
   all.err.push(...err); all.sp.push(...sp); all.off += off; all.n += n;
 }
 console.log(`РАЗОМ (${withRoute ? 'з маршрутом' : 'без маршруту'}): похибка медіана ${pct(all.err, .5)} м, p90 ${pct(all.err, .9)} м, >300 м ${Math.round(100 * all.off / all.n)}%, швидкість ±${pct(all.sp, .5)} км/год (p90 ${pct(all.sp, .9)})`);
