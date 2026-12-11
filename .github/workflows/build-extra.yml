@@ -1,6 +1,6 @@
 # Збирає додаткові дані «Наві» прямо на GitHub: місця для пошуку, смуги на перехрестях і готовий голос.
 # Запускається сам, коли змінюються скрипти в tools/, або вручну: Actions → «Дані Наві» → Run workflow.
-# Результат — коміт у data/ (pois.json, lanes.json, voice.json, voice-*.mp3, extra-report.txt).
+# Результат — коміт у data/ (pois.json, lanes.json, anchors.json, voice.json, voice-*.mp3, extra-report.txt).
 name: Дані Наві
 on:
   workflow_dispatch:
@@ -39,10 +39,12 @@ jobs:
             nwr/railway=station,halt nwr/public_transport=station nwr/aeroway=aerodrome nwr/office=government \
             nwr/man_made=bridge w/bridge:name nwr/natural=water -o pois.pbf --overwrite
           osmium tags-filter region.pbf w/turn:lanes w/turn:lanes:forward w/turn:lanes:backward -o lanes.pbf --overwrite
+          osmium tags-filter region.pbf n/highway=traffic_signals n/crossing=traffic_signals n/traffic_calming \
+            n/railway=level_crossing,tram_level_crossing -o anchors.pbf --overwrite
           ls -la *.pbf
       - name: Місця і смуги
         continue-on-error: true
-        run: python tools/extract_extra.py --pois pois.pbf --lanes lanes.pbf --out data --report data/extra-report.txt
+        run: python tools/extract_extra.py --pois pois.pbf --lanes lanes.pbf --anchors anchors.pbf --out data --report data/extra-report.txt
       - name: Голос
         continue-on-error: true
         run: |
@@ -59,7 +61,7 @@ jobs:
           git config user.name "navi-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/extra-report.txt
-          for f in data/pois.json data/lanes.json data/voice.json data/voice-*.mp3; do if [ -f "$f" ]; then git add "$f"; fi; done
-          git commit -m "Дані: місця, смуги, голос ($(date -u +%Y-%m-%d))" || exit 0
+          for f in data/pois.json data/lanes.json data/anchors.json data/voice.json data/voice-*.mp3; do if [ -f "$f" ]; then git add "$f"; fi; done
+          git commit -m "Дані: місця, смуги, якорі, голос ($(date -u +%Y-%m-%d))" || exit 0
           git pull --rebase origin "$GITHUB_REF_NAME"
           git push origin "HEAD:$GITHUB_REF_NAME"

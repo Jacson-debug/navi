@@ -5,11 +5,15 @@
   data/pois.json  — місця для пошуку: станції метро й вокзали, кафе, магазини, аптеки, лікарні,
                     відділення пошти, школи, парки, мости… (лише ті, що мають назву)
   data/lanes.json — смуги руху перед перехрестями (OSM turn:lanes): куди веде кожна смуга
+  data/anchors.json — «якорі» для ведення без GPS: світлофори, «лежачі поліцейські», переїзди
+                    через колії (залізничні й трамвайні) — точки, де телефон «відчуває» місце
 
 Вхід — уже відфільтровані osmium-tool файли (так у сотні разів швидше, ніж читати всю Україну):
   osmium tags-filter region.pbf nwr/amenity nwr/shop ... -o pois.pbf
   osmium tags-filter region.pbf w/turn:lanes w/turn:lanes:forward w/turn:lanes:backward -o lanes.pbf
-  python tools/extract_extra.py --pois pois.pbf --lanes lanes.pbf --out data
+  osmium tags-filter region.pbf n/highway=traffic_signals n/crossing=traffic_signals n/traffic_calming \
+      n/railway=level_crossing,tram_level_crossing -o anchors.pbf
+  python tools/extract_extra.py --pois pois.pbf --lanes lanes.pbf --anchors anchors.pbf --out data
 
 Координати — у тій самій площині, що й граф доріг (tools/prepare_osm.py, опора 50.4501, 30.5234),
 тож смуги прив'язуються до вузлів графа напряму, без перебудови карти.
@@ -290,6 +294,59 @@ class LaneHandler(BaseHandler):
         self.out.append((round(J[0], 1), round(J[1], 1), round(P[0], 1), round(P[1], 1), val))
 
 
+# Якорі: 1 — світлофор (авто стоїть перед ним), 2 — «лежачий поліцейський» / штучна нерівність,
+# 3 — переїзд через колії (залізниця, трамвай)
+CALMING = {'bump', 'hump', 'table', 'cushion', 'yes', 'rumble_strip', 'dip', 'double_dip'}
+
+
+class AnchorHandler(BaseHandler):
+    def __init__(self):
+        if osmium:
+            super().__init__()
+        self.out = []
+        self.errors = 0
+        self.by = {1: 0, 2: 0, 3: 0}
+
+    def node(self, n):
+        try:
+            if not n.location.valid():
+                return
+            t = n.tags
+            lat, lon = n.location.lat, n.location.lon
+            if not inside(lat, lon):
+                return
+            k = 0
+            if t.get('highway') == 'traffic_signals' or t.get('crossing') == 'traffic_signals':
+                k = 1
+            elif t.get('railway') in ('level_crossing', 'tram_level_crossing'):
+                k = 3
+            elif t.get('traffic_calming') in CALMING:
+                k = 2
+            if not k:
+                return
+            x, y = xy(lat, lon)
+            self.out.append((round(x, 1), round(y, 1), k))
+            self.by[k] += 1
+        except Exception:
+            self.errors += 1
+
+
+def write_anchors(anc, path):
+    # дублікати (той самий вид у межах 3 м) — один раз
+    seen, out = set(), []
+    for a in sorted(anc):
+        key = (round(a[0] / 3), round(a[1] / 3), a[2])
+        if key in seen:
+            continue
+        seen.add(key); out.append(a)
+    data = {'v': 1, 'built': time.strftime('%Y-%m-%d'), 'origin': [LAT0, LON0],
+            'kinds': ['', 'світлофор', 'нерівність', 'переїзд'],
+            'x': [a[0] for a in out], 'y': [a[1] for a in out], 'k': [a[2] for a in out]}
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, separators=(',', ':'))
+    return len(out)
+
+
 def dedup(pois):
     """Та сама назва й вид ближче 80 м — це одне місце (точка + контур будівлі)."""
     cell = {}
@@ -354,6 +411,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--pois', help='PBF з місцями (після osmium tags-filter)')
     ap.add_argument('--lanes', help='PBF з turn:lanes (після osmium tags-filter)')
+    ap.add_argument('--anchors', help='PBF зі світлофорами, нерівностями й переїздами (після osmium tags-filter)')
     ap.add_argument('--out', default='data')
     ap.add_argument('--limit', type=int, default=90000, help='найбільше місць у файлі')
     ap.add_argument('--report', default=None)
@@ -384,6 +442,14 @@ def main():
         n = write_lanes(h.out, os.path.join(a.out, 'lanes.json'))
         size = os.path.getsize(os.path.join(a.out, 'lanes.json')) / 1e6
         rep.append(f'смуги: {n} перехресть-підходів (помилок {h.errors}), {size:.2f} МБ, {time.time() - t0:.0f} с')
+    if a.anchors:
+        t0 = time.time()
+        h = AnchorHandler()
+        h.apply_file(a.anchors, locations=False)
+        n = write_anchors(h.out, os.path.join(a.out, 'anchors.json'))
+        size = os.path.getsize(os.path.join(a.out, 'anchors.json')) / 1e6
+        rep.append(f'якорі: {n} (світлофорів {h.by[1]}, нерівностей {h.by[2]}, переїздів {h.by[3]}; помилок {h.errors}), '
+                   f'{size:.2f} МБ, {time.time() - t0:.0f} с')
     for r in rep:
         print(r)
     if a.report:
