@@ -115,6 +115,9 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
     // водій не їде ідеально по осьовій: перебудови, об'їзди ям — курс «гуляє» (opts.wander, рад)
     if (opts.wander) { const old = wob; if (v > 1) wob += -wob * dt / 3 + opts.wander * Math.sqrt(2 * dt / 3) * randn(wr); omega += (wob - old) / dt * (v > 1 ? 1 : 0); }
     const wCar = [0.02 * randn(rng) * (v > 0.3 ? 1 : 0), 0.02 * randn(rng) * (v > 0.3 ? 1 : 0), omega];
+    // opts.shaky — кріплення тремтить на бруківці (рад/с по кожній осі), щопівхвилини 5 с удвічі сильніше
+    const sh = opts.shaky && v > 0.5 ? opts.shaky * (t % 30 < 5 ? 2 : 1) : 0;
+    if (sh) for (let i = 0; i < 3; i++) wCar[i] += sh * randn(wr);
     const gyro = toPhone(R, wCar).map((x, i) => x + gyrBias[i] + gyrNoise * randn(rng));
     samples.push(lin ? { t, acc, gyro, lin } : { t, acc, gyro });
     truth.push({ t, x: pos[0], y: pos[1], v, hdg, seg: si });
