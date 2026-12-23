@@ -32,7 +32,7 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
   const accDrift = [0, 0, 0];
   const stopProb = opts.stopProb ?? 0.35;
 
-  const r = route(graph, fromNode, toNode);
+  const r = opts.route ?? route(graph, fromNode, toNode);   // opts.route — готовий шлях {nodes, edges}
   if (!r) throw new Error('маршрут не знайдено');
   const pts = r.nodes.map(n => graph.nodeXY(n));
   // план: сегменти з курсами, повороти на вузлах, зупинки
@@ -40,7 +40,7 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
   const segs = [];
   for (let i = 0; i < pts.length - 1; i++) {
     const ge = graph.edge(r.edges[i]);
-    const vmax = Math.min(cruise, FREE[ge.cls] ?? cruise) * (ge.jam ?? 1);
+    const vmax = Math.min(cruise, (FREE[ge.cls] ?? cruise) * (opts.speedK ?? 1)) * (ge.jam ?? 1);
     segs.push({ a: pts[i], b: pts[i + 1], len: dist(pts[i], pts[i + 1]), hdg: hdgOf(pts[i], pts[i + 1]), vmax: Math.max(2, vmax) });
   }
   // зупинка на початку сегмента i (перехрестя). У «жорсткому» режимі — як справжні світлофори: 10–50 с.
@@ -54,7 +54,7 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
   let stopLeft = opts.initialStop ?? 3; // стоїмо на старті
   let turnFrom = null, turnTo = null, turnLen = 0, turnS = 0; // згладжений поворот
   const total = segs.reduce((p, c) => p + c.len, 0);
-  let travelled = 0;
+  let travelled = 0, wob = 0; const wr = mulberry32((opts.seed ?? 1) + 9000);
   while (si < segs.length && t < 3600) {
     const seg = segs[si];
     const remain = seg.len - s;
@@ -112,6 +112,8 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
       const lp = toPhone(R, aCar).map((x, i) => x + (vib + 0.03) * randn(rng) + (i === 2 ? bump : 0) + 0.03 * Math.sin(t / 40 + i));
       lin = ios ? lp.map(x => -x) : lp;
     }
+    // водій не їде ідеально по осьовій: перебудови, об'їзди ям — курс «гуляє» (opts.wander, рад)
+    if (opts.wander) { const old = wob; if (v > 1) wob += -wob * dt / 3 + opts.wander * Math.sqrt(2 * dt / 3) * randn(wr); omega += (wob - old) / dt * (v > 1 ? 1 : 0); }
     const wCar = [0.02 * randn(rng) * (v > 0.3 ? 1 : 0), 0.02 * randn(rng) * (v > 0.3 ? 1 : 0), omega];
     const gyro = toPhone(R, wCar).map((x, i) => x + gyrBias[i] + gyrNoise * randn(rng));
     samples.push(lin ? { t, acc, gyro, lin } : { t, acc, gyro });
