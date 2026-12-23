@@ -57,6 +57,7 @@ export class MotionProcessor {
     this.turnSpeedEst = null;
     this.distance = 0;
     this._aHF = 0; this._yawTF = 0;   // згладжені |горизонтальне прискорення| і кутова швидкість — для швидкості з повороту
+    this._tiltV = [0, 0, 0]; this._tiltA = 0; this.onRoad = false;
     this._tiltF = 0;                  // обертання навколо горизонтальних осей: телефон беруть у руки
     this.handledUntil = -1e9;
   }
@@ -150,8 +151,13 @@ export class MotionProcessor {
     this.yawRate = v3.dot(gyro, this.up);
 
     // Телефон взяли в руки / він перекинувся: авто так не крутиться (крен і тангаж авто — частки рад/с).
-    const tilt = v3.norm(v3.sub(gyro, v3.scale(this.up, this.yawRate)));
-    this._tiltF = lp(this._tiltF, tilt, dt, 0.25);
+    // Згладжуємо САМ вектор, а не його довжину: бруківка трясе туди-сюди й усереднюється в нуль, а рука
+    // повертає в один бік. Інакше тряска на Подільському узвозі (23.12) виглядала як «телефон у руках».
+    const tv = v3.sub(gyro, v3.scale(this.up, this.yawRate)), ta = 1 - Math.exp(-dt / 0.25);
+    this._tiltV = v3.add(v3.scale(this._tiltV, 1 - ta), v3.scale(tv, ta));
+    this._tiltA = lp(this._tiltA, v3.norm(tv), dt, 0.25);
+    // До поїздки обережніше: будь-яке крутіння — це руки. onRoad виставляє рушій, коли фікси показали їзду.
+    this._tiltF = this.onRoad ? v3.norm(this._tiltV) : this._tiltA;
     if (this._tiltF > 0.7) this.handledUntil = this.t + 2.5;
     const handled = this.t < this.handledUntil;
 

@@ -200,11 +200,12 @@ function initWasmRouter(graph) {
 }
 
 // Єдина точка пошуку шляху: WebAssembly, а якщо він недоступний — запасний JS.
-async function findRoute(from, to, { maxExpand = 300000, timeoutMs = 9000 } = {}) {
-  const g = S.graph;
+// ahead — ребро, яким зараз їдемо: маршрут не починаємо з розвороту на ньому, якщо є інший шлях.
+async function findRoute(from, to, { maxExpand = 300000, timeoutMs = 9000, ahead = -1 } = {}) {
+  const g = S.graph, back = ahead >= 0 ? g.rev[ahead] : -1;
   if (window.NAVI_RLVL < 1 && S.wasmReady) {
     const w = S.wasm || await Promise.race([S.wasmReady, new Promise(r => setTimeout(() => r(null), 4000))]);
-    if (w) return wasmLock(() => findRouteWasm(w, g, from, to, maxExpand, timeoutMs));
+    if (w) return wasmLock(() => findRouteWasm(w, g, from, to, maxExpand, timeoutMs, back));
   }
   S.engineUsed = 'JS (запасний)';
   return routeAsync(g, from, to, speedByIdFrom(g, S.traffic, TrafficMemory.slot()), VMAX, { maxExpand, timeoutMs, cold: COLD });
@@ -215,10 +216,11 @@ function wasmLock(fn) {
   let rel; S._wl = new Promise(r => { rel = r; });
   return prev.catch(() => { }).then(fn).finally(rel);
 }
-async function findRouteWasm(w, g, from, to, maxExpand, timeoutMs) {
+async function findRouteWasm(w, g, from, to, maxExpand, timeoutMs, back = -1) {
     {
       S.engineUsed = 'WebAssembly';
-      const ov = trafficOverrides(g, S.traffic, TrafficMemory.slot());
+      let ov = trafficOverrides(g, S.traffic, TrafficMemory.slot());
+      if (back >= 0) { ov = new Map(ov || []); ov.set(back, Math.min(2, g.len[back] / 150)); }   // розворот «коштує» ≈2.5 хв
       // WebAssembly швидкий (300 тис. вузлів ≈ 80 мс): даємо йому всю область — інакше далекі
       // міста (Миронівка, ~120 км дорогою) не знаходились, бо пошук упирався в ліміт.
       maxExpand = Math.max(maxExpand, 1200000);
@@ -749,7 +751,7 @@ async function routeTo(f) {
       stage('route:iso-ok');
       tries++;
       stage('route:engine');
-      for (const f0 of froms) { from = f0; r = await findRoute(from, to, { maxExpand: 300000, timeoutMs: 9000 }); if (r) break; if (performance.now() - t0 > 9000) break; }
+      for (const f0 of froms) { from = f0; r = await findRoute(from, to, { maxExpand: 300000, timeoutMs: 9000, ahead: st.speed > 2 && st.edge && f0 === st.edge.b ? st.edge.id : -1 }); if (r) break; if (performance.now() - t0 > 9000) break; }
       stage('route:async-done');
       if (r) break;
       if (performance.now() - t0 > 9000) break;
@@ -966,14 +968,17 @@ function updateTurn() {
   let d;           // відстань до наступного маневру
   let from;        // з якого ребра маршруту рахувати повороти
   const now = Date.now();
-  if (idx < 0 && R.idx.has(g.rev[st.edge.id])) {
+  // Рушій побачив, що авто їде маршрутом назад: на вулиці маршруту, але не туди — потрібен новий маршрут.
+  const wrongWay = st.wrongWayT && now - st.wrongWayT < 15000 && st.wrongWayT > (S.rebuildT || 0);
+  if (wrongWay) idx = -1;
+  else if (idx < 0 && R.idx.has(g.rev[st.edge.id])) {
     // та сама вулиця, лише прив'язка в зворотний бік (шум Wi-Fi) — це ще маршрут
     idx = R.idx.get(g.rev[st.edge.id]); d = st.s ?? 0;
   }
   // Гіроскоп щойно побачив поворот, якого на маршруті немає, і рушій переніс точку на ту вулицю —
   // це справжній з'їзд: «поруч із маршрутом» тут не рятуємо, одразу перебудовуємо.
   const gyroOff = st.turnSnapT && Date.now() - st.turnSnapT < 15000 && !R.idx.has(st.edge.id) && !st.routeLock;
-  if (idx < 0 && st.xy && !gyroOff) {
+  if (idx < 0 && st.xy && !gyroOff && !wrongWay) {
     // Позиція без GPS «гуляє» на десятки метрів і на перехрестях чіпляється за сусідні вулиці.
     // Якщо ми поруч із маршрутом — ведемо далі, а не перебудовуємо (раніше саме тут маршрут
     // перебудовувався кожні 4 с, підказка зникала, і повороти пропускались).
@@ -993,7 +998,7 @@ function updateTurn() {
   if (idx >= 0) {
     if (d === undefined) d = st.edge.len - (st.s ?? 0);
     from = idx; S._routeI = idx; S._offT = 0; onR = true;
-  } else if (edges.length && g.a[edges[0]] === st.edge.b) {
+  } else if (!wrongWay && edges.length && g.a[edges[0]] === st.edge.b) {
     // Ще не на маршруті, але прямуємо в його початок — підказка вже потрібна
     d = st.edge.len - (st.s ?? 0);
     from = -1;
@@ -1003,11 +1008,12 @@ function updateTurn() {
     if (!S._offT) S._offT = now;
     const grace = st.source === 'gps' ? 3000 : 8000;
     const turnedOff = st.turnSnapT && now - st.turnSnapT < 15000 && !R.idx.has(st.edge.id);
-    if ((now - S._offT > grace || turnedOff) && S.target && !S.routing && S.rebuildAt !== st.edge.id && now - (S.rebuildT || 0) > 4000) {
-      S.rebuildAt = st.edge.id; S.rebuildT = now; logEvent('reroute', turnedOff || gyroOff ? 'gyro' : st.source);
+    if ((now - S._offT > grace || turnedOff || wrongWay) && S.target && !S.routing && S.rebuildAt !== st.edge.id && now - (S.rebuildT || 0) > 4000) {
+      S.rebuildAt = st.edge.id; S.rebuildT = now; logEvent('reroute', wrongWay ? 'back' : turnedOff || gyroOff ? 'gyro' : st.source);
+      st.turnSnapT = 0;   // цей з'їзд уже враховано — не перебудовувати через нього знову кожні 4 с
       const to = S.routeInfo ? S.routeInfo.nodes[S.routeInfo.nodes.length - 1] : g.nearestNode([S.target.x, S.target.y]);
       S.routing = true;
-      findRoute(st.edge.b, to, { maxExpand: 150000, timeoutMs: 5000 })
+      findRoute(st.edge.b, to, { maxExpand: 150000, timeoutMs: 5000, ahead: st.edge.id })
         .then(r => { if (r) { if (S.alts) hideAlts(); setActiveRoute(r); toast('Перебудовую маршрут'); S.voice?.say('Маршрут перебудовано', 'reroute', 20, ['reroute']); if (Date.now() - (S.ttAskT || 0) > 60000) ttCheck([r]); } })
         .catch(e => logErr('rebuild: ' + e.message))
         .finally(() => { S.routing = false; });
@@ -1229,11 +1235,17 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { try { localStorage.setItem(FIXLOG_KEY, JSON.stringify(S.fixLog)); } catch { } }
 });
 logEvent('start', document.getElementById('ver')?.textContent || '');
+// Що кажуть датчики: d — тремтіння (м/с²), g — обертання (рад/с), n — нахил у руках. З цього видно,
+// чому рушій вважає, що авто стоїть чи їде (23.12 позначки «стоп» не було навіть на світлофорах).
+function sensorTag() {
+  const e = S.engine; if (!e || !e._sensorsLive()) return ' без датчиків';
+  return ` d${(e._vibStd || 0).toFixed(2)} g${(e._gyrF || 0).toFixed(2)} n${(e.motion._tiltF || 0).toFixed(2)}${e.state.handled ? ' руки' : ''}`;
+}
 // Що бачив водій: кожні 5 с — показана точка, швидкість і чи йде вона по маршруту.
 // Без цього з журналу видно лише сирі позиції від iOS, а не те, куди «вела» Наві.
 setInterval(() => {
   const st = S.engine?.state; if (!S.fixLog || !st?.latlon || !S.sensorsOn) return;
-  const tag = (st.routeLock ? 'маршрут' : S.routeInfo ? (S._offT ? 'поза' : 'на') : '') + (st.stopped || S.engine._idle ? ' стоп' : '');
+  const tag = (st.routeLock ? 'маршрут' : S.routeInfo ? (S._offT ? 'поза' : 'на') : '') + (st.stopped || S.engine._idle ? ' стоп' : '') + sensorTag();
   S.fixLog.push([Date.now(), +st.latlon[0].toFixed(6), +st.latlon[1].toFixed(6), Math.round(st.spread || 0), +(st.speed || 0).toFixed(1),
     st.heading != null ? Math.round(((st.heading * 180 / Math.PI) % 360 + 360) % 360) : '', 'est', st.source || '', tag, '']);
 }, 5000);

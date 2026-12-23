@@ -60,6 +60,7 @@ export class NavEngine {
     const now = this.now();
     this.lastMotionWall = now;
     if (this.recording) this._recordMotion(sample);
+    this.motion.onRoad = !!this._droveT && now - this._droveT < 600;
     const r = this.motion.pushSample(sample);
     if (!r || !r.ready) { if (r && !r.ready) this.state.mode = 'calibrating'; return; }
     // Поворот авто — з гіроскопа навколо вертикалі. Якщо телефон крутять у руках — це не поворот.
@@ -88,7 +89,7 @@ export class NavEngine {
         const n = w.length; mx /= n; my /= n; mz /= n;
         let vv = 0; for (const v of w) vv += (v[0] - mx) ** 2 + (v[1] - my) ** 2 + (v[2] - mz) ** 2;
         const vib = Math.sqrt(vv / n), gyr = Math.hypot(sample.gyro[0], sample.gyro[1], sample.gyro[2]);
-        this._vibStd = vib;
+        this._vibStd = vib; this._gyrF = gyr;
         // Еталон — лише на рівному ходу за GPS: на поворотах (раніше вчили й там) у «тремтіння» потрапляло
         // доцентрове прискорення, еталон роздувався, і на малій швидкості рушій вважав, що стоїмо (симуляція 12.12).
         const trusty = this.state.source === 'gps' && this.vMeas > 6 && Math.abs(r.yawRate) < 0.05;
@@ -381,6 +382,7 @@ export class NavEngine {
       const hi = this.vMeas + 3.5 * dtm + 1.5, lo = this.vMeas - 8 * dtm - 1.5;
       v = Math.max(lo, Math.min(hi, v));
     }
+    if (v > 2.5 && (kind === 'wifi' || kind === 'gnss')) this._droveT = now;   // не з повороту: його дає й рука
     this.vMeas = Math.max(0, v); this.vMeasT = now; this.vMeasKind = kind;
   }
 
@@ -453,8 +455,10 @@ export class NavEngine {
       rl.stopT = quiet ? rl.stopT + dt : 0; rl.movT = quiet ? 0 : rl.movT + dt;
       // І рушати без доказу руху не можна: телефон у руках на стоянці — ще не поїздка.
       const evid = this._movingEvidence(now);
+      if (evid && this.motion.onRoad) this._droveT = now;   // їдемо далі: без Wi-Fi фіксів можна їхати й довше 10 хв
       rl.tilt = (rl.tilt || 0) + ((this.motion._tiltF || 0) - (rl.tilt || 0)) * Math.min(1, dt / 5);   // у тримачі < 0.2 рад/с
-      const inHand = rl.tilt > 0.3 && !(this.vMeas > 2 && now - this.vMeasT < 60);
+      // Лише поки ще не їхали: у 0.8.44 це правило спрацювало від тряски на ходу, і точка завмерла (журнал 23.12).
+      const inHand = rl.tilt > 0.3 && !this.motion.onRoad;
       stop = rl.stopT >= 1 || inHand || (!evid && rl.v < 1.5);
       if (rl.stopT >= 3 && !rl.stopRec) { rl.stopRec = true; rl.stop = { s: rl.s, sigma: rl.sigma }; }
       if (!quiet) rl.stopRec = false;
@@ -488,7 +492,9 @@ export class NavEngine {
     this._rlOffT = now;
     // Повертаємось на 16 с назад, на маршрут, і повторюємо ці секунди (відстань + гіроскоп) по карті:
     // точка опиняється на вулиці, куди авто справді повернуло, і новий маршрут будується звідти.
-    if (tr.length > 8) {
+    const far = this._wifiFar && now - this._wifiFar.t < 15 ? this._wifiFar : null;
+    if (far) this.pf.initAround(far.xy, Math.max(60, far.acc));     // щойно Wi-Fi показав, де ми насправді
+    else if (tr.length > 8) {
       const pf = this.pf, [, s0, sg0] = tr[0];
       pf.routeSet = null; pf.N = pf.Nbase; pf.kSpread = 0.28; pf.p = [];
       for (let i = 0; i < pf.N; i++) {
@@ -573,6 +579,13 @@ export class NavEngine {
     const rl = this.rl, R = this.route; if (!rl || !R) return false;
     const win = Math.max(trusted ? 4000 : 1500, 3 * rl.sigma + 2 * sigma);
     const i0 = this._routeIdx(rl.s - win), i1 = this._routeIdx(rl.s + win);
+    // Маршрут почався позаду нас («розверніться»), а авто їде далі: Wi-Fi лежить ДО початку маршруту.
+    if (trusted && rl.s < 400) {
+      const h = this.g.hdg[R.edges[0]], a = this.g.pointOnEdge(R.edges[0], 0);
+      const x = xy[0] - a[0], y = xy[1] - a[1], u = x * Math.sin(h) + y * Math.cos(h), side = Math.abs(x * Math.cos(h) - y * Math.sin(h));
+      const p = this._routeProject(xy);
+      if (u < -Math.max(80, 2 * sigma) && side < -u && (!p || p.d > Math.max(80, 2 * sigma))) { this._rlWrongWay(-u); return true; }
+    }
     let best = null;
     for (let i = i0; i <= i1; i++) {
       const e = R.edges[i], a = this.g.pointOnEdge(e, 0), b = this.g.pointOnEdge(e, this.g.len[e]);
@@ -584,7 +597,7 @@ export class NavEngine {
       if (!best || cost < best.cost) best = { d, s, cost };
     }
     if (!best || best.d > 2.5 * sigma + 50) return false;
-    if (trusted) rl.f.fix(best.s, Math.hypot(sigma, 10));
+    if (trusted) { if (!this._rlWifi(best.s, sigma)) return true; }
     else {
       // Вежі: iOS пише похибку ±1400 м, але в журналах 01–11.12 центр кола лежав за 35–150 м від дороги (СКВ).
       // Раніше рушій вірив заявленій похибці (σ ≈ 780 м), і вежі майже не рухали точку. Тепер похибку міряємо
@@ -598,6 +611,32 @@ export class NavEngine {
     this._rlRefresh();
     this.state.rlFixes = (this.state.rlFixes || 0) + 1;
     return true;
+  }
+  // Wi-Fi на маршруті: місце, середня швидкість між двома фіксами і напрямок. false — їдемо маршрутом НАЗАД.
+  _rlWifi(z, sigma) {
+    const rl = this.rl, now = this.now(), W = rl.wf || (rl.wf = []);
+    while (W.length && now - W[0].t > 45) W.shift();
+    const p = [...W].reverse().find(w => now - w.t >= 5);
+    if (p) {
+      const dt = now - p.t, sg = Math.hypot(sigma, p.sigma), v = (z - p.z) / dt;
+      // Фікси двічі поспіль посунулись проти маршруту (або раз, але дуже далеко): водій не розвернувся,
+      // як просив маршрут, а їде далі (23.12, вул. Білоруська: точка 40 с їхала в протилежний бік).
+      const back = p.z - z;
+      if (back > Math.max(60, 1.2 * sg)) rl.back = (rl.back || 0) + 1; else if (back < 20) rl.back = 0;
+      if (rl.back >= 2 || back > Math.max(150, 3 * sg)) {
+        this._rlWrongWay(back);
+        return false;
+      }
+      if (v > 2.5 && z - p.z > Math.max(80, 2 * sg)) this._droveT = now;
+      if (v > -1) rl.f.speed(Math.max(0, v), Math.hypot(2.5, sg / dt));
+    }
+    W.push({ t: now, z, sigma });
+    rl.f.fix(z, Math.hypot(sigma, 10));
+    return true;
+  }
+  _rlWrongWay(m) {
+    this._event('offroute', 'їдемо проти маршруту, ' + Math.round(m) + ' м');
+    this.rl = null; this._rlOffT = this.now(); this.state.wrongWayT = Date.now();
   }
   _rlShow() {
     const rl = this.rl; if (!rl) return;
@@ -747,7 +786,11 @@ export class NavEngine {
     // Стрибок відносно власної впевненої оцінки — лише поки останній добрий фікс свіжий.
     // Інакше після довгої їзди наосліп застосунок міг назавжди відкидати справжній GPS.
     if (plausible && this.lastGoodGps && fix.t - this.lastGoodGps.t < 30 && this.state.xy && this.state.confidence > 0.5 && this.state.spread < 60) {
-      if (dist(xy, this.state.xy) > 250 + 3 * acc) plausible = false;
+      if (dist(xy, this.state.xy) > 250 + 3 * acc) {
+        // Wi-Fi не підробляють: два узгоджені фікси поспіль означають, що помиляється точка, а не вони.
+        const c = this.prevCand, dt = c ? fix.t - c.t : 99;
+        if (!(kind === 'wifi' && dt <= 20 && dist(xy, c.xy) < 35 * Math.max(0.5, dt) + acc + c.acc + 20)) plausible = false;
+      }
     }
     // Узгоджений з вежами Wi-Fi-фікс — правда, навіть якщо «останній добрий» далеко: той міг бути застарілим.
     if (!plausible && wifiOk && this.lastNet && fix.t - this.lastNet.t < 90 && dist(xy, this.lastNet.xy) < this.lastNet.acc + 2 * acc + 300) plausible = true;
@@ -781,9 +824,15 @@ export class NavEngine {
     // По маршруту Wi-Fi уточнює місце на маршруті. Два Wi-Fi-фікси поспіль далеко від маршруту —
     // справжній з'їзд: тоді відпускаємо маршрут і ведемо за Wi-Fi (а застосунок перебудує маршрут).
     if (kind === 'wifi' && this.rl) {
-      if (this._rlMeasure(xy, Math.max(30, 0.6 * acc), true)) this.rl.offWifi = 0;
-      // точний Wi-Fi (≤60 м) далеко від маршруту — досить одного (11.12 чекали другого 34 с)
-      else if (acc <= 60 || ++this.rl.offWifi >= 2) this.rl = null;
+      const onR = this._rlMeasure(xy, Math.max(30, 0.6 * acc), true);
+      if (onR) { if (this.rl) this.rl.offWifi = 0; this._wifiFar = null; }
+      else {
+        this._wifiFar = { t: now, xy, acc };
+        // точний Wi-Fi (≤60 м) далеко від маршруту — досить одного (11.12 чекали другого 34 с); гірший —
+        // теж одного, якщо він далеко від точки, а вежі показують туди само (23.12: точка лишилась за 1 км позаду)
+        const net = this.lastNet && fix.t - this.lastNet.t < 180 && dist(xy, this.lastNet.xy) < 700 && dist(xy, this.state.xy) > 500;
+        if (acc <= 60 || net || ++this.rl.offWifi >= 2) this.rl = null;
+      }
     }
     this.lastFixWall = now;
     // GPS повернувся: стару оцінку по маршруту викидаємо. До 0.8.44 вона лишалась «замороженою», і коли GPS
