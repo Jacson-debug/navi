@@ -13,6 +13,9 @@ const EDGE_SPEED_CAP = { 1: 11, 2: 19, 3: 22, 4: 26, 5: 36 };
 // двір/проїзд ~18, житлова ~30, районна ~40, магістраль ~50, швидкісна ~60 км/год (місто, зі світлофорами).
 const TYPICAL_SPEED = { 1: 5, 2: 8.5, 3: 11, 4: 13.5, 5: 17 };
 
+// Ознака затору: стільки зупинок (від 3 с) за стільки секунд; їдемо без зупинки довше JAM_FREE — затор минув
+// (довше тримати повільний темп не можна: у симуляції точка відставала після звичайних світлофорів).
+const JAM_STOPS = 2, JAM_WINDOW = 120, JAM_FREE = 15;
 export class NavEngine {
   constructor(graph, opts = {}) {
     this.g = graph;
@@ -496,13 +499,20 @@ export class NavEngine {
       stop = rl.stopT >= 1 || inHand || (!evid && rl.v < 1.5);
       if (rl.stopT >= 3 && !rl.stopRec) { rl.stopRec = true; rl.stop = { s: rl.s, sigma: rl.sigma }; }
       if (!quiet) rl.stopRec = false;
+      // Затор: кілька окремих зупинок за короткий час, і відтоді ще не їхали довго без зупинки. 26.12
+      // о 17:50–17:57 між зупинками точка розганялась до 60 км/год і забігла на 750 м уперед.
+      const S = rl.stops || (rl.stops = []);
+      if (rl.stopT >= 3 && !rl.stopOn) { rl.stopOn = true; S.push(now); }
+      if (rl.movT >= 3) rl.stopOn = false;
+      while (S.length && now - S[0] > JAM_WINDOW) S.shift();
+      rl.jam = S.length >= JAM_STOPS && rl.movT < JAM_FREE;
       if (rl.stop && rl.movT >= 12) { const st = rl.stop; rl.stop = null; this._rlLightAnchor(st); }
       if (r.vTurn != null) { rl.vt += r.vTurn; rl.vtN++; }
     }
     if (rl.acc < 0.25) return;
     const T = rl.acc; rl.acc = 0;
     const lb = this._lbSpeed(now);
-    f.step(T, { stopped: stop, sure: rl.stopT > 60, known: r ? (lb && lb.sv < 0.25 * lb.v && lb.v > 14 ? lb.v : null) : vBase });
+    f.step(T, { stopped: stop, jam: !!rl.jam, sure: rl.stopT > 60, known: r ? (lb && lb.sv < 0.25 * lb.v && lb.v > 14 ? lb.v : null) : vBase });
     if (r) {
       f.yaw(r.handled ? null : -this.gyroHeading, T);
       if (now - rl.vtT >= 1) {      // v = a/ω приходить 50 разів/с і сильно корельоване — раз на секунду

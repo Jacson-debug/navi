@@ -12,6 +12,7 @@ const STEP = 5;             // м, крок таблиць уздовж марш
 const NET_TAU = 15;         // с, типове запізнення позиції за вежами (журнали 01–11.12: 5–40 с)
 const YAW_SIGMA = 0.3;      // рад, допуск «курс авто ↔ курс маршруту»
 const TRUST_STRAIGHT = 0.06, TRUST_MAX = 5, TRUST_LOST = -4;   // логарифм шансів «ми на маршруті»: приріст на прямій за с, стеля, межа з'їзду
+const JAM_SPEED = 4;         // м/с, між зупинками в заторі (журнал 26.12: ~1–1.5 км за 7 хв разом із зупинками)
 const ALWAYS_DRIVE = 0.06;  // частка гіпотез, що не вірять датчику зупинки (він уже двічі помилково «зупиняв» точку)
 
 export class RouteFilter {
@@ -54,15 +55,17 @@ export class RouteFilter {
   _cl(s) { return Math.max(0, Math.min(this.total, s)); }
 
   // Крок руху. stopped — датчики кажуть «стоїмо» (sure — уже довго, тоді вірять усі гіпотези),
-  // known = виміряний темп (м/с) або null (тоді — типовий для дороги).
-  step(dt, { stopped = false, sure = false, known = null } = {}) {
+  // known = виміряний темп (м/с) або null (тоді — типовий для дороги), jam — тягнемось у заторі: рух між
+  // зупинками повільний. Чверть гіпотез затору не вірить — на випадок, якщо дорога вже вільна.
+  step(dt, { stopped = false, sure = false, known = null, jam = false } = {}) {
     const q = 0.9 * Math.sqrt(dt), a = 1 - Math.exp(-dt / NET_TAU), kk = 0.02 * Math.sqrt(dt);
     for (let i = 0; i < N; i++) {
       let v = this.v[i];
       if (stopped && (sure || !this.free[i])) v *= Math.exp(-dt / 0.4);
       else {
         const typ = this._at(this.V, this.s[i]), cap = typ * this.k[i];
-        const goal = known === null ? cap : Math.min(known * (0.5 + 0.5 * this.k[i]), Math.max(typ, 8) * 2);
+        let goal = known === null ? cap : Math.min(known * (0.5 + 0.5 * this.k[i]), Math.max(typ, 8) * 2);
+        if (jam && i % 4) goal = Math.min(goal, JAM_SPEED * this.k[i]);
         // розганяємось не швидше ~2 м/с², гальмуємо не різкіше ~3
         v += Math.max(-3 * dt, Math.min(2 * dt, (goal - v) * dt / 5)) + q * randn(this.rng);
         this.k[i] = Math.max(0.35, Math.min(2.6, this.k[i] * Math.exp(kk * randn(this.rng))));

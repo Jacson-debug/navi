@@ -8,6 +8,7 @@ import { simulateDrive, rotationMatrix } from '../js/simulator.js';
 import { mulberry32, dist, randn } from '../js/geo.js';
 // SIG=1 — світлофори на перехрестях великих вулиць (якорі рушія + червоне в симуляції); CITY=1 — поїздки містом;
 // JAM=0.03 — ще й зупинки в заторах будь-де (4–30 с); OSF=1 — гравітацію відділяє «iOS» (як у справжньому
+// CRAWL=1 — затор 7 хв з кожних 12 (2 — рідший), RVIB=1 — тремтіння як у журналі 26.12, NOWIFI=1 — лише вежі.
 // GAP=90 — застосунок у фоні GAP с раз на 5 хв. SHAKE=0.4 — телефон трясеться в кріпленні (бруківка). FLICK=1 — GPS уривками; WOB=0.06 — водій «гуляє» в смузі (рад). SPD=0.7 / 1.35 — авто їде повільніше / швидше, ніж рушій вважає типовим; OSF — див. вище (як у справжньому
 // iPhone; без цього зупинки детектор майже не бачить), QUIET=1 — ще й тихий акселерометр.
 // LOG=1 — вежі такі, як у справжніх журналах 01–11.12 (заявлено ±0.4–2.6 км, насправді вбік від дороги
@@ -47,7 +48,7 @@ const pct = (a, q) => { const s = [...a].sort((x, y) => x - y); return s.length 
 const all = { raw: [], err: [], sp: [], off: 0, n: 0 };
 for (let k = +(process.env.K0 || 0); k < N; k++) {
   const [A, B] = TRIPS[k % TRIPS.length], rng = mulberry32(77 + k);
-  const sim = simulateDrive(g, nearNode(...A), nearNode(...B), { seed: 500 + k, speedK: +(process.env.SPD || 1), wander: +(process.env.WOB || 0), shaky: +(process.env.SHAKE || 0), cruise: process.env.CRUISE ? +process.env.CRUISE + rng() * 4 : 22 + rng() * 8, stopProb: +(process.env.JAM || 0.004), stopLong: !!process.env.JAM, signals: SIGNALS, accNoise: process.env.QUIET ? 0.03 : undefined, osFusion: !!(process.env.OSF || process.env.QUIET), initialStop: +(process.env.STOP0 || 2), R: rotationMatrix(rng() * 6.28, 0.6 + rng() * 0.9, (rng() - 0.5) * 0.6), harsh: !!process.env.HARSH });
+  const sim = simulateDrive(g, nearNode(...A), nearNode(...B), { seed: 500 + k, speedK: +(process.env.SPD || 1), wander: +(process.env.WOB || 0), shaky: +(process.env.SHAKE || 0), crawl: +(process.env.CRAWL || 0), realVib: !!process.env.RVIB, cruise: process.env.CRUISE ? +process.env.CRUISE + rng() * 4 : 22 + rng() * 8, stopProb: +(process.env.JAM || 0.004), stopLong: !!process.env.JAM, signals: SIGNALS, accNoise: process.env.QUIET ? 0.03 : undefined, osFusion: !!(process.env.OSF || process.env.QUIET), initialStop: +(process.env.STOP0 || 2), R: rotationMatrix(rng() * 6.28, 0.6 + rng() * 0.9, (rng() - 0.5) * 0.6), harsh: !!process.env.HARSH });
   let simT = 0, rawXY = null; const rawErr = [];   // rawErr — похибка «сирої» позиції від iOS (так показує карта без нашого рушія)
   const eng = new NavEngine(g, { motion: { gravitySign: -1 }, filter: { rng: mulberry32(9 + k) }, now: () => simT });
   { const pg = eng.pushGps.bind(eng); eng.pushGps = (f) => { rawXY = P.toXY(f.lat, f.lon); pg(f); }; }
@@ -76,7 +77,7 @@ for (let k = +(process.env.K0 || 0); k < N; k++) {
         const q = sim.truth[Math.max(0, i - Math.round(L.lag * 50))], [lat, lon] = P.toLL(q.x + L.nx, q.y + L.ny), u = lr();
         eng.pushGps({ t: smp.t, lat, lon, accuracy: u < 0.55 ? 1414 : u < 0.8 ? 450 + lr() * 500 : 1450 + lr() * 1100, speed: null });
       }
-      if (smp.t >= L.nextWifi) {
+      if (smp.t >= L.nextWifi && !process.env.NOWIFI) {
         L.nextWifi = smp.t + 30 + lr() * 140;
         const [lat, lon] = P.toLL(tr.x + randn(lr) * 30, tr.y + randn(lr) * 30);
         eng.pushGps({ t: smp.t, lat, lon, accuracy: 60 + lr() * 70, speed: null });
