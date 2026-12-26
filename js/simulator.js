@@ -48,6 +48,11 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
   // світлофори (opts.signals — вузли): червоне з імовірністю signalProb, стоїмо 8–60 с
   if (opts.signals) for (let i = 1; i < segs.length; i++) if (opts.signals.has(r.nodes[i]) && rng() < (opts.signalProb ?? 0.5)) stops[i] = Math.max(stops[i], 8 + rng() * 52);
 
+  // Затор (opts.crawl): із 3-ї по 10-ту хвилину кожних 12 хв авто то стоїть 8–50 с, то сунеться 5–25 с
+  // на 1.5–6 м/с — як 26.12 о 17:50–17:57.
+  const cr = mulberry32((opts.seed ?? 1) + 7000); let crStop = false, crV = 0, crNext = 0;
+  // Тремтіння як у журналі 26.12 (opts.realVib), СКВ за трьома осями: стоїмо 0.12–0.38, у русі від 0.5.
+  const vr = mulberry32((opts.seed ?? 1) + 8000); let vibN = 0, vibK = 1;
   const truth = [], samples = [];
   let t = 0, v = 0, si = 0, s = 0; // поточний сегмент і відстань на ньому
   let hdg = segs[0].hdg, pos = pts[0].slice();
@@ -65,6 +70,16 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
     let vTarget = Math.min(seg.vmax, Math.sqrt(vEnd * vEnd + 2 * dMax * Math.max(0, remain - 3)));
     if (vTarget < 1.5) vTarget = 1.5; // доповзаємо до самого вузла, зупинка відбувається на нім
     let a = 0;
+    const crawl = opts.crawl && t % 720 >= 180 && t % 720 < 600;
+    if (crawl) {
+      if (t >= crNext) {
+        crStop = !crStop;
+        const soft = opts.crawl === 2;   // 2 — рідший затор: їде 10–60 с на 3–8 м/с, стоїть 5–25 с
+        crNext = t + (soft ? (crStop ? 5 + cr() * 20 : 10 + cr() * 50) : crStop ? 8 + cr() * 42 : 5 + cr() * 20);
+        crV = soft ? 3 + cr() * 5 : 1.5 + cr() * 4.5;
+      }
+      vTarget = crStop ? 0 : Math.min(vTarget, crV);
+    }
     if (stopLeft > 0) { stopLeft -= dt; v = 0; a = 0; }
     else {
       if (v < vTarget) a = Math.min(aMax, (vTarget - v) / dt);
@@ -101,7 +116,9 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
     // система авто: x вправо, y вперед, z вгору. Доцентрове: поворот ліворуч (ω>0) → прискорення ліворуч (x<0)
     const aCar = [-v * omega, a, 0];
     const f = [aCar[0], aCar[1], aCar[2] + 9.81];           // питома сила (W3C: показ датчика)
-    const vib = v > 0.3 ? 0.3 + 0.03 * v : (harsh ? 0.07 : 0);   // вібрація дороги росте зі швидкістю; холостий хід
+    if (t >= vibN) { vibN = t + 4; vibK = vr(); }
+    const vib = opts.realVib ? (v > 0.3 ? (0.5 + 0.06 * v) * (1 + 1.2 * vibK * vibK) : 0.12 + 0.24 * vibK * vibK) / Math.sqrt(3)
+      : v > 0.3 ? 0.3 + 0.03 * v : (harsh ? 0.07 : 0);   // вібрація дороги росте зі швидкістю; холостий хід
     if (harsh) for (let i = 0; i < 3; i++) accDrift[i] = Math.max(-0.3, Math.min(0.3, accDrift[i] + 0.004 * randn(rng)));
     const bump = harsh && v > 3 && rng() < 0.002 ? 2.5 * randn(rng) : 0;
     const fPhone = toPhone(R, f).map((x, i) => x + accBias[i] + accDrift[i] + (i === 2 ? bump : 0) + (accNoise + vib) * randn(rng));
@@ -109,7 +126,7 @@ export function simulateDrive(graph, fromNode, toNode, opts = {}) {
     // Як iOS: окремо «рух без гравітації» (Core Motion) — з невеликою похибкою вертикалі й шумом.
     let lin = null;
     if (opts.osFusion) {
-      const lp = toPhone(R, aCar).map((x, i) => x + (vib + 0.03) * randn(rng) + (i === 2 ? bump : 0) + 0.03 * Math.sin(t / 40 + i));
+      const lp = toPhone(R, aCar).map((x, i) => x + (opts.realVib ? vib : vib + 0.03) * randn(rng) + (i === 2 ? bump : 0) + 0.03 * Math.sin(t / 40 + i));
       lin = ios ? lp.map(x => -x) : lp;
     }
     // водій не їде ідеально по осьовій: перебудови, об'їзди ям — курс «гуляє» (opts.wander, рад)
