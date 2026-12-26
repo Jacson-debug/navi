@@ -91,6 +91,11 @@ export class RouteFilter {
     this.trust = Math.min(TRUST_MAX, this.trust + Math.log(L) + (turning ? 0.6 : TRUST_STRAIGHT) * dt);
     this._norm();
   }
+  // Перерва без датчиків: за цей час авто могло проїхати до ds м (а могло стояти). Курс звіряємо заново.
+  afterGap(ds) {
+    for (let i = 0; i < N; i++) { const d = ds * this.rng(); this.s[i] = this._cl(this.s[i] + d); this.lag[i] = this.s[i]; }
+    this.yawSet = false; this.psiH = null; this.trust = Math.max(this.trust, 0);
+  }
   speed(z, sigma) { this._weigh(i => Math.exp(-0.5 * ((z - this.v[i]) / sigma) ** 2) + 0.05); }
 
   // Точна позиція (Wi-Fi) на маршруті. Якщо гіпотез там майже нема — помилялись ми: пересіваємо навколо неї.

@@ -18,6 +18,15 @@ export class NavEngine {
     this.g = graph;
     this.proj = makeProjection(graph.origin[0], graph.origin[1]);
     this.motion = new MotionProcessor(opts.motion);
+    // Рівні тремтіння «стоїмо / їдемо» для цього авто й тримача вчаться лише за GPS. Під тривогою GPS нема,
+    // тож пам'ятаємо їх між запусками (у node-тестах localStorage нема — нічого не відбувається).
+    try {
+      const L = JSON.parse(globalThis.localStorage?.getItem('navi.vibLevels') || 'null');
+      if (L && L.v === 1) {
+        if (L.p > 0 && L.m > 0) { this.motion.lvlParked = L.p; this.motion.lvlMoving = L.m; }
+        if (L.r > 0) this._vibRef = L.r;
+      }
+    } catch { }
     this.pf = new GraphParticleFilter(graph, opts.filter);
     this.gyroHeading = 0;        // інтегрований курс гіроскопа (рад, + ліворуч)
     this.lastStepHeading = 0;
@@ -58,7 +67,16 @@ export class NavEngine {
   // ---------- вхід датчиків ----------
   pushMotion(sample) {
     const now = this.now();
+    const gap = this.lastMotionWall ? now - this.lastMotionWall : 0;
     this.lastMotionWall = now;
+    if (gap > 20) this._afterGap(gap);
+    if (now - (this._lvlSaveT || 0) > 60) {
+      this._lvlSaveT = now;
+      const m = this.motion;
+      if ((m.lvlParked > 0 && m.lvlMoving > 0) || this._vibRef > 0) {
+        try { globalThis.localStorage?.setItem('navi.vibLevels', JSON.stringify({ v: 1, p: m.lvlParked, m: m.lvlMoving, r: this._vibRef })); } catch { }
+      }
+    }
     if (this.recording) this._recordMotion(sample);
     this.motion.onRoad = !!this._droveT && now - this._droveT < 600;
     const r = this.motion.pushSample(sample);
@@ -94,9 +112,12 @@ export class NavEngine {
         // доцентрове прискорення, еталон роздувався, і на малій швидкості рушій вважав, що стоїмо (симуляція 12.12).
         const trusty = this.state.source === 'gps' && this.vMeas > 6 && Math.abs(r.yawRate) < 0.05;
         if (trusty && !r.handled) this._vibRef = this._vibRef == null ? vib : this._vibRef * 0.995 + vib * 0.005;
-        // поріг не вище 0.2 м/с²: еталон, вивчений на трасі, не має «зупиняти» повільну їзду містом
-        const thr = this._vibRef != null ? Math.min(0.2, Math.max(0.05, 0.4 * this._vibRef)) : 0.15;
-        const quiet = vib < thr && gyr < 0.08 && !r.handled;
+        // Поріг: журнал 26.12 (iPhone у тримачі, двигун працює) — на стоянці 0.06–0.36 м/с², у русі від
+        // 1.6 м/с — 0.49 і більше. Раніше стеля була 0.2, і стоянку не впізнавало: точка «їхала» 3–7 м/с.
+        // Стеля 0.38: еталон, вивчений на трасі, не має «зупиняти» повільну їзду містом.
+        const thr = this._vibRef != null ? Math.min(0.38, Math.max(0.15, 0.4 * this._vibRef)) : 0.3;
+        this._gyrS = (this._gyrS ?? gyr) + (gyr - (this._gyrS ?? gyr)) * 0.05;    // ~0.4 с: миттєве значення шумить
+        const quiet = vib < thr && this._gyrS < 0.1 && !r.handled;
         this._idleT = quiet ? (this._idleT || 0) + r.dt : 0;
         this._idle = this._idleT > 2;
       }
@@ -213,6 +234,19 @@ export class NavEngine {
     if (this.pf.kSpread > 0) this.pf.collapseSpeed();   // темп виміряний — множники швидкості не потрібні
   }
 
+  // Застосунок був у фоні (чи екран вимкнений): датчиків не було gap с. Де авто зараз і куди повернене —
+  // невідомо. 26.12 після 1.5 хв у фоні точка поїхала у зворотний бік, а потім стрибнула на старе місце.
+  // Тож: невизначеність — на всю можливу відстань, курс гіроскопа звіряємо заново, прив'язку Wi-Fi до
+  // старої вулиці забуваємо (наступний фікс ставить точку сам).
+  _afterGap(gap) {
+    const r = Math.min(1500, 40 + 10 * gap);
+    this._event('gap', 'датчиків не було ' + Math.round(gap) + ' с');
+    this.gpsSnap = null; this._bigDisc = null; this._latCand = null; this._holdFar = null;
+    this._yawHist = []; this._vibWin = []; this._idleT = 0; this._idle = false;
+    if (this.state.xy && this.pf.p.length) this.pf.reseedAround(this.state.xy, r, 0.8);
+    this.state.spread = Math.max(this.state.spread || 0, r);
+    if (this.rl) { this.rl.f.afterGap(Math.min(3000, 20 * gap)); this.rl.tr = []; this.rl.stopT = 0; this.rl.movT = 0; this._rlRefresh(); }
+  }
   _sensorsLive(now = this.now()) { return !!(this.lastMotionWall && now - this.lastMotionWall < 1.5 && this.motion.ready); }
 
   // З якою швидкістю (м/с) котити гіпотези зараз.
@@ -666,8 +700,18 @@ export class NavEngine {
   pushGps(fix) {
     if (this.recording) { this.fixLog.push({ k: 'g', ...fix }); if (this.fixLog.length > 20000) this.fixLog.splice(0, 5000); }
     const xy = this.proj.toXY(fix.lat, fix.lon);
-    const acc = fix.accuracy ?? 30;
-    if (isFinite(fix.t)) this._fixClockOffset = fix.t - this.now();
+    // Давня позиція (iOS віддає кешовану, «вік» > 30 с): це не те, де ми зараз. 26.12 на старті прийшов
+    // GPS-фікс віком 4.5 хв за 2.4 км — його прийняли як свіжий, і справжній Wi-Fi ±21 м відкидався,
+    // а показана точка ще пів хвилини стояла на старому місці. Тепер такий фікс лише задає коло пошуку
+    // (коли ще нічого нема), а далі ігнорується.
+    const age = isFinite(fix.t) ? this.now() - fix.t : 0;
+    const stale = age > 30;
+    if (stale) {
+      this.state.staleFixes = (this.state.staleFixes || 0) + 1;
+      if (this.pf.p.length) return;
+    }
+    const acc = stale ? Math.min(3000, (fix.accuracy ?? 30) + 12 * age) : (fix.accuracy ?? 30);
+    if (isFinite(fix.t) && !stale) this._fixClockOffset = fix.t - this.now();
     // Підміна «в Перу»: координата далеко за межами карти — одразу відкидаємо, ні на що не впливає.
     const B = this.g.bounds;
     if (B && (xy[0] < B.minX - 30000 || xy[0] > B.maxX + 30000 || xy[1] < B.minY - 30000 || xy[1] > B.maxY + 30000)) {
@@ -679,7 +723,7 @@ export class NavEngine {
     // без них, навіть якщо iOS пише похибку 25–40 м. Так було в журналі тривоги: «±38 м» без швидкості —
     // це Wi-Fi, а не GPS; раніше через них програма перемикалась «GPS ↔ Wi-Fi» і показ стрибав.
     const hasSpeed = fix.speed != null && fix.speed >= 0 && isFinite(fix.speed);
-    const kind = (acc <= 15 || (acc <= 40 && hasSpeed)) ? 'gnss' : acc <= 250 ? 'wifi' : acc <= 3000 ? 'net'
+    const kind = stale ? 'net' : (acc <= 15 || (acc <= 40 && hasSpeed)) ? 'gnss' : acc <= 250 ? 'wifi' : acc <= 3000 ? 'net'
       : acc <= 50000 ? 'coarse' : 'junk';
     this.lastKind = kind; this.lastAcc = acc; this.lastAnyWall = this.now();
     if (kind === 'junk') return;
@@ -780,7 +824,8 @@ export class NavEngine {
     let plausible = true;
     if (this.lastGoodGps) {
       const dt = Math.max(0.5, fix.t - this.lastGoodGps.t);
-      const maxMove = 35 * dt + acc + 30;   // 126 км/год у середньому — більше в місті не буває
+      // + похибка й того фіксу: 26.12 Wi-Fi ±21 м за 130 м від щойно прийнятого ±153 м відкидався як «стрибок»
+      const maxMove = 35 * dt + acc + Math.min(this.lastGoodGps.acc ?? 0, 300) + 30;   // 126 км/год у середньому
       if (dist(xy, this.lastGoodGps.xy) > maxMove) plausible = false;
     }
     // Стрибок відносно власної впевненої оцінки — лише поки останній добрий фікс свіжий.
@@ -819,7 +864,7 @@ export class NavEngine {
     this.state.spoof = false; this.state.spoofByNet = false;
     this.state.gps = kind === 'gnss' ? 'ok' : 'wifi';
     this.state.leadAcc = acc;
-    this.lastGoodGps = { t: fix.t, xy };
+    this.lastGoodGps = { t: fix.t, xy, acc };
     if (kind === 'wifi') this._lbPush(xy, Math.max(30, 0.6 * acc)); else this._lb = null;
     // По маршруту Wi-Fi уточнює місце на маршруті. Два Wi-Fi-фікси поспіль далеко від маршруту —
     // справжній з'їзд: тоді відпускаємо маршрут і ведемо за Wi-Fi (а застосунок перебудує маршрут).
@@ -960,14 +1005,23 @@ export class NavEngine {
       const pred = this.gpsSnap.xy, dtp = now - this.gpsSnap.t;
       const sp = 15 + 3.5 * dtp, sf = Math.max(20, acc * 0.6);
       const dd = dist(pred, m.point);
+      // Розрив у сотні метрів — це не «гулящий» фікс (ті стрибають на ~300 м), а зламаний прогноз (давній
+      // старт, довга перерва). Wi-Fi не підробляють: ставимо точку на нього, а не тримаємось старої вулиці.
+      if (dd > Math.max(800, 4 * (sp + sf))) { this._bigDisc = null; this._latCand = null; this.state.wifiResets = (this.state.wifiResets || 0) + 1; }
+      else {
       // Великий розрив: один фікс може бути викидом (у журналі ±144 м «стрибнув» на 300 м і назад),
       // тож перший раз зсуваємося на третину, а повністю — коли другий фікс підтвердить.
-      let K = (sp * sp) / (sp * sp + sf * sf);
+      let K = (sp * sp) / (sp * sp + sf * sf), confirmed = false;
       if (dd > 3 * sf + sp) {
         const prevBig = this._bigDisc && fix.t - this._bigDisc.t < 15 && dist(this._bigDisc.xy, xy) < 1.5 * (this._bigDisc.acc + acc) / 2 + 30;
         K = prevBig ? 1 : 0.35;
-        this._bigDisc = { t: fix.t, xy, acc };
+        // другий фікс поспіль підтвердив розрив — точка на нього, без «тримаймось своєї вулиці»
+        // (26.12 два узгоджені Wi-Fi ±60 м за 350 м, а точка ще пів хвилини стояла на сусідній вулиці)
+        confirmed = !!prevBig;
+        this._bigDisc = confirmed ? null : { t: fix.t, xy, acc };
       } else this._bigDisc = null;
+      if (confirmed) { this._latCand = null; this.state.wifiJumps = (this.state.wifiJumps || 0) + 1; }
+      else {
       const bxy = [pred[0] + K * (m.point[0] - pred[0]), pred[1] + K * (m.point[1] - pred[1])];
       let bb = null;
       // Напрямок руху: курс із фіксів або напрям «прогноз → фікс». На двосторонній вулиці це єдине,
@@ -1017,6 +1071,8 @@ export class NavEngine {
       } else {
         if (bAny && !bAny.lateral) this._latCand = null;
         if (bAny) m = bAny.c;
+      }
+      }
       }
     }
     this.gpsSnap = m
