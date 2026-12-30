@@ -10,6 +10,7 @@ import { mulberry32, randn, wrapAngle } from './geo.js';
 const N = 500;
 const STEP = 5;             // м, крок таблиць уздовж маршруту
 const NET_TAU = 15;         // с, типове запізнення позиції за вежами (журнали 01–11.12: 5–40 с)
+const NET_NEAR = 0.15, NET_TIMES = 2;   // стільки веж поспіль, біля яких майже нема гіпотез, — точка втекла
 const YAW_SIGMA = 0.3;      // рад, допуск «курс авто ↔ курс маршруту»
 const TRUST_STRAIGHT = 0.06, TRUST_MAX = 5, TRUST_LOST = -4;   // логарифм шансів «ми на маршруті»: приріст на прямій за с, стеля, межа з'їзду
 const JAM_SPEED = 4;         // м/с, між зупинками в заторі (журнал 26.12: ~1–1.5 км за 7 хв разом із зупинками)
@@ -78,6 +79,7 @@ export class RouteFilter {
 
   // Курс гіроскопа psi (рад, + = праворуч, накопичений). null — телефон крутять у руках, починаємо звіряти знову.
   yaw(psi, dt) {
+    this.psi = psi;
     if (psi === null) { this.yawSet = false; this.psiH = null; return; }
     if (!this.yawSet) { for (let i = 0; i < N; i++) this.o[i] = psi - this._at(this.H, this.s[i]); this.yawSet = true; return; }
     const a = 1 - Math.exp(-dt / 10);          // повільний дрейф гіроскопа вчимо на ходу
@@ -123,13 +125,30 @@ export class RouteFilter {
     this._weigh(i => Math.exp(-0.5 * ((z - this.s[i]) / sigma) ** 2) + 0.01);
   }
   // Позиція за вежами: проєкція z із запізненням. power < 1 — нової інформації мало (щойно була сусідня).
-  net(z, sigma, power = 1) {
+  // tight — справжня (менша) похибка веж: нею перевіряємо, чи хмара гіпотез узагалі там, де вежі.
+  net(z, sigma, power = 1, tight = sigma) {
+    // Вежі двічі поспіль не там, де вся хмара гіпотез, — помиляється хмара (30.12 о 19:05, коли Наві 21 с була
+    // згорнута, точка забігла вперед). Самі ваги тут не рятують: біля веж гіпотез уже нема. Підсаджуємо.
+    let near = 0;
+    for (let i = 0; i < N; i++) near += this.w[i] * Math.exp(-0.5 * ((z - this.lag[i]) / tight) ** 2);
+    if (near < NET_NEAR) this.netBad = (this.netBad || 0) + 1; else this.netBad = 0;
+    if (this.netBad >= NET_TIMES) { this._seedNet(z, tight); this.netBad = 0; power = 1; }
     this._weigh(i => {
       const d = this.s[i] - this.lag[i], sg = Math.hypot(sigma, 0.7 * d);
       return Math.pow(Math.exp(-0.5 * ((z - this.lag[i]) / sg) ** 2) * sigma / sg + 0.03, power);
     });
   }
 
+  // Чверть гіпотез — туди, де авто за вежами (з поправкою на їхнє запізнення).
+  _seedNet(z, sigma) {
+    this._resample();
+    for (let i = 0; i < N; i++) if (this.rng() < 0.25) {
+      this.lag[i] = this._cl(z + 0.7 * sigma * randn(this.rng));
+      this.v[i] = this._at(this.V, this.lag[i]) * (0.2 + 0.9 * this.rng());
+      this.s[i] = this._cl(this.lag[i] + this.v[i] * NET_TAU);
+      if (this.yawSet && this.psi != null) this.o[i] = this.psi - this._at(this.H, this.s[i]);
+    }
+  }
   _weigh(f) { for (let i = 0; i < N; i++) this.w[i] *= f(i); this._norm(); }
   _norm() {
     let S = 0; for (let i = 0; i < N; i++) S += this.w[i];

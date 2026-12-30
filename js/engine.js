@@ -630,6 +630,9 @@ export class NavEngine {
       const p = this._routeProject(xy);
       if (u < -Math.max(80, 2 * sigma) && side < -u && (!p || p.d > Math.max(80, 2 * sigma))) { this._rlWrongWay(-u); return true; }
     }
+    // Убік від дороги вежі помиляються на ~150 м, а не на заявлені ~800. Із заявленою похибкою точка, що відстала
+    // на 1–2 км, «знаходила» вежу поруч із собою (за 1 км убік від маршруту), і вежі її не повертали.
+    const side = trusted ? sigma : Math.min(sigma, 150);
     let best = null;
     for (let i = i0; i <= i1; i++) {
       const e = R.edges[i], a = this.g.pointOnEdge(e, 0), b = this.g.pointOnEdge(e, this.g.len[e]);
@@ -637,7 +640,7 @@ export class NavEngine {
       let u = ((xy[0] - a[0]) * dx + (xy[1] - a[1]) * dy) / L2; u = Math.max(0, Math.min(1, u));
       const d = Math.hypot(xy[0] - a[0] - dx * u, xy[1] - a[1] - dy * u), s = R.cum[i] + u * this.g.len[e];
       // серед рівно близьких точок — та, що ближче до нашої оцінки (маршрут може петляти)
-      const cost = d * d / (sigma * sigma) + (s - rl.s) ** 2 / (rl.sigma ** 2 + sigma * sigma);
+      const cost = d * d / (side * side) + (s - rl.s) ** 2 / (rl.sigma ** 2 + sigma * sigma);
       if (!best || cost < best.cost) best = { d, s, cost };
     }
     if (!best || best.d > 2.5 * sigma + 50) return false;
@@ -647,10 +650,13 @@ export class NavEngine {
       // Раніше рушій вірив заявленій похибці (σ ≈ 780 м), і вежі майже не рухали точку. Тепер похибку міряємо
       // самі — за відхиленням веж убік від маршруту; поки вимірів мало, припускаємо 250 м.
       rl.net.push(best.d); if (rl.net.length > 8) rl.net.shift();
-      let q = 2 * 250 * 250; for (const d of rl.net) q += d * d;
-      const sg = Math.hypot(1.3 * Math.sqrt(q / (rl.net.length + 2)), best.d, 80);
-      // сусідні позиції помиляються однаково (та сама вежа) — разом вони не точніші за одну
-      const now = this.now(); rl.f.net(best.s, sg, Math.min(1, (now - rl.netT) / 25)); rl.netT = now;
+      let q = 0; for (const d of rl.net) q += d * d;
+      const spread = (prior) => Math.hypot(1.3 * Math.sqrt((2 * prior * prior + q) / (rl.net.length + 2)), best.d, 80);
+      // сусідні позиції помиляються однаково (та сама вежа) — разом вони не точніші за одну.
+      // spread(100) ближче до справжньої похибки (журнал 30.12: медіана ~140 м, а заявлено 1–2 км): нею ловимо,
+      // що точка від веж утекла. Звичайна вага веж лишається обережнішою.
+      const now = this.now(); rl.f.net(best.s, spread(250), Math.min(1, (now - rl.netT) / 25), spread(100));
+      rl.netT = now;
     }
     this._rlRefresh();
     this.state.rlFixes = (this.state.rlFixes || 0) + 1;
