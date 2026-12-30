@@ -94,9 +94,15 @@ export class RouteFilter {
     this.trust = Math.min(TRUST_MAX, this.trust + Math.log(L) + (turning ? 0.6 : TRUST_STRAIGHT) * dt);
     this._norm();
   }
-  // Перерва без датчиків: за цей час авто могло проїхати до ds м (а могло стояти). Курс звіряємо заново.
-  afterGap(ds) {
-    for (let i = 0; i < N; i++) { const d = ds * this.rng(); this.s[i] = this._cl(this.s[i] + d); this.lag[i] = this.s[i]; }
+  // Перерва без датчиків gap с (застосунок у фоні). У журналах 26.12 і 30.12 водій перемикав застосунки,
+  // коли стояв чи плентався в заторі: за перерву авто проїжджало 0–5 м/с. Тож гіпотези розкидаємо вперед
+  // рівномірно до min(власний темп, 8 м/с)·gap (у 0.8.46 — до 20 м/с·gap, і в заторі точка стрибала на
+  // 0.7–1.4 км уперед). Курс звіряємо заново.
+  afterGap(gap) {
+    for (let i = 0; i < N; i++) {
+      const d = gap * this.rng() * Math.max(2, Math.min(8, this.v[i]));
+      this.s[i] = this._cl(this.s[i] + d); this.lag[i] = this.s[i];
+    }
     this.yawSet = false; this.psiH = null; this.trust = Math.max(this.trust, 0);
   }
   speed(z, sigma) { this._weigh(i => Math.exp(-0.5 * ((z - this.v[i]) / sigma) ** 2) + 0.05); }

@@ -248,7 +248,7 @@ export class NavEngine {
     this._yawHist = []; this._vibWin = []; this._idleT = 0; this._idle = false;
     if (this.state.xy && this.pf.p.length) this.pf.reseedAround(this.state.xy, r, 0.8);
     this.state.spread = Math.max(this.state.spread || 0, r);
-    if (this.rl) { this.rl.f.afterGap(Math.min(3000, 20 * gap)); this.rl.tr = []; this.rl.stopT = 0; this.rl.movT = 0; this._rlRefresh(); }
+    if (this.rl) { this.rl.f.afterGap(gap); this.rl.tr = []; this.rl.stopT = 0; this.rl.movT = 0; this._rlRefresh(); }
   }
   _sensorsLive(now = this.now()) { return !!(this.lastMotionWall && now - this.lastMotionWall < 1.5 && this.motion.ready); }
 

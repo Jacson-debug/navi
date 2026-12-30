@@ -9,7 +9,7 @@ import { mulberry32, dist, randn } from '../js/geo.js';
 // SIG=1 — світлофори на перехрестях великих вулиць (якорі рушія + червоне в симуляції); CITY=1 — поїздки містом;
 // JAM=0.03 — ще й зупинки в заторах будь-де (4–30 с); OSF=1 — гравітацію відділяє «iOS» (як у справжньому
 // CRAWL=1 — затор 7 хв з кожних 12 (2 — рідший), RVIB=1 — тремтіння як у журналі 26.12, NOWIFI=1 — лише вежі.
-// GAP=90 — застосунок у фоні GAP с раз на 5 хв. SHAKE=0.4 — телефон трясеться в кріпленні (бруківка). FLICK=1 — GPS уривками; WOB=0.06 — водій «гуляє» в смузі (рад). SPD=0.7 / 1.35 — авто їде повільніше / швидше, ніж рушій вважає типовим; OSF — див. вище (як у справжньому
+// GAP=90 — застосунок у фоні GAP с раз на 5 хв; GAPSLOW=60 — у фоні, коли стоїмо чи плентаємось. SHAKE=0.4 — телефон трясеться в кріпленні (бруківка). FLICK=1 — GPS уривками; WOB=0.06 — водій «гуляє» в смузі (рад). SPD=0.7 / 1.35 — авто їде повільніше / швидше, ніж рушій вважає типовим; OSF — див. вище (як у справжньому
 // iPhone; без цього зупинки детектор майже не бачить), QUIET=1 — ще й тихий акселерометр.
 // LOG=1 — вежі такі, як у справжніх журналах 01–11.12 (заявлено ±0.4–2.6 км, насправді вбік від дороги
 // 35–150 м, а вздовж — запізнення на 5–40 с), раз на 5–40 с; Wi-Fi ±60–130 м (σ ~40 м) раз на 30–170 с.
@@ -58,11 +58,17 @@ for (let k = +(process.env.K0 || 0); k < N; k++) {
   if (withRoute) eng.setRoute(sim.route.edges);
   let lastNet = -100, lastWifi = 0, lastGps = -10;
   const lr = mulberry32(3100 + k), L = { lag: 15, nx: 0, ny: 0, sd: 50 + lr() * 100, nextNet: 20, nextWifi: 30 + lr() * 140 };
-  const err = [], sp = []; let off = 0, n = 0, rlN = 0; const srcN = {};
+  const err = [], sp = []; let off = 0, n = 0, rlN = 0; const srcN = {}; let gapEnd = -1e9;
   for (let i = 0; i < sim.samples.length; i++) {
     const smp = sim.samples[i], tr = sim.truth[i]; simT = smp.t; curTr = tr;
     // GAP=90 — застосунок у фоні: раз на 5 хв на GAP с ні датчиків, ні фіксів, ні кроків рушія
     if (process.env.GAP && smp.t > 60 && (smp.t - 60) % 300 < +process.env.GAP) continue;
+    // GAPSLOW=60 — так, як у журналах 26.12 і 30.12: водій іде з застосунку, коли стоїть чи плентається
+    // (швидкість < 4 м/с), не частіше ніж раз на 4 хв, на GAPSLOW с
+    if (process.env.GAPSLOW) {
+      if (gapEnd > smp.t) continue;
+      if (smp.t > 60 && tr.v < 4 && smp.t - gapEnd > 240) { gapEnd = smp.t + +process.env.GAPSLOW; continue; }
+    }
     eng.pushMotion(smp);
     // FLICK=1 — GPS то є, то нема, як під час тривоги: 15 с раз на 3 хв
     const flick = process.env.FLICK && smp.t % 180 < 15;
